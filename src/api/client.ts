@@ -1,5 +1,5 @@
 import { FLOWUS_RATE, RequestBudget, retryDelayMs, systemClock, type Clock } from "../core/budget";
-import type { DatabaseSnapshot, FlowNode, FlowUsSource, Identity, PageType } from "../core/model";
+import type { DatabaseSnapshot, FlowNode, FlowUsSource, Identity, MediaListing, PageType, RemoteFile } from "../core/model";
 import {
   cellsFromProperties,
   columnNames,
@@ -7,6 +7,7 @@ import {
   richTextToPlain,
   titleFromProperties,
 } from "../core/render";
+import { AttachmentDownloadError, filesFromProperties, mediaFromBlock } from "../core/attachments";
 import { FlowUsApiError, explainFlowUsError, redactSecret, type ErrorContext } from "./errors";
 import { buildApiUrl, type HttpClient } from "./http";
 import { allowsWorkspaceDirectory, asResourceScope, readAccess } from "./scope";
@@ -18,6 +19,7 @@ const SECTIONS = ["team", "shared", "private", "favorites"] as const;
  * Read-only FlowUs V2 client.
  * Write routes (POST /v2/pages, PATCH, DELETE, mutations, uploads) are intentionally absent.
  * POST /v2/databases/:id/query is a read query, not a mutation.
+ * File bytes are read with GET from the temporary URL returned on a block. POST /v2/files/upload-url is never called.
  */
 export class FlowUsClient implements FlowUsSource {
   private readonly http: HttpClient;
@@ -139,6 +141,102 @@ export class FlowUsClient implements FlowUsSource {
       lastEditedTime: typeof database.last_edited_time === "string" ? database.last_edited_time : "",
       columns,
       rows,
+    };
+  }
+
+  async listMedia(pageId: string): Promise<MediaListing> {
+    const files: RemoteFile[] = [];
+    const seen = new Set<string>();
+    const budget = { calls: 0 };
+    let truncated = false;
+    const walk = async (id: string, depth: number): Promise<void> => {
+      if (truncated || depth > 8 || seen.has(id)) return;
+      seen.add(id);
+      const page = await this.listChildBlocks(id, budget);
+      if (page.truncated) truncated = true;
+      for (const block of page.blocks) {
+        if (files.length >= 80) {
+          truncated = true;
+          return;
+        }
+        if (!block || block.in_trash === true) continue;
+        const media = mediaFromBlock(block);
+        if (media) files.push(media);
+        const type = typeof block.type === "string" ? block.type : "";
+        if (block.has_children === true && typeof block.id === "string" && !SKIP_BLOCK_WALK.has(type) && !MEDIA_BLOCK_TYPES.has(type)) {
+          await walk(block.id, depth + 1);
+        }
+      }
+    };
+    await walk(pageId, 0);
+    return { files, truncated };
+  }
+
+  async refreshMedia(blockId: string): Promise<RemoteFile | null> {
+    const block = await this.send("GET", `/v2/blocks/${encodeURIComponent(blockId)}`, { context: "page" });
+    return mediaFromBlock(block);
+  }
+
+  /**
+   * Download a temporary file URL. Unauthenticated first; bearer is sent only after 401/403
+   * and only when the caller marks the URL as an internal FlowUs file.
+   * CDN bytes do not consume the JSON API budget.
+   */
+  async download(url: string, options?: { authenticatedRetry?: boolean }): Promise<Uint8Array> {
+    const first = await this.fetchBytes(url, {});
+    if (isHttpOk(first.status)) return first.bytes;
+    if ((first.status === 401 || first.status === 403) && options?.authenticatedRetry && this.token) {
+      const second = await this.fetchBytes(url, { Authorization: `Bearer ${this.token}` });
+      if (isHttpOk(second.status)) return second.bytes;
+      throw new AttachmentDownloadError(second.status, "附件下载失败");
+    }
+    throw new AttachmentDownloadError(first.status, "附件下载失败");
+  }
+
+  private async listChildBlocks(id: string, budget: { calls: number }): Promise<{ blocks: any[]; truncated: boolean }> {
+    const items: any[] = [];
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    for (let page = 0; page < 5; page += 1) {
+      if (budget.calls >= 30) return { blocks: items, truncated: true };
+      budget.calls += 1;
+      const payload = (await this.send("GET", `/v2/blocks/${encodeURIComponent(id)}/children`, {
+        context: "page",
+        query: { page_size: PAGE_SIZE, start_cursor: cursor },
+      })) as ListPayload;
+      items.push(...(payload.results ?? []));
+      if (!payload.has_more || !payload.next_cursor || seen.has(payload.next_cursor)) return { blocks: items, truncated: false };
+      seen.add(payload.next_cursor);
+      cursor = payload.next_cursor;
+    }
+    return { blocks: items, truncated: true };
+  }
+
+  private async fetchBytes(
+    url: string,
+    headers: Record<string, string>,
+  ): Promise<{ status: number; headers: Record<string, string>; bytes: Uint8Array }> {
+    try {
+      return await withTimeout(this.readBytes(url, headers), DOWNLOAD_TIMEOUT_MS);
+    } catch (error) {
+      if (error instanceof AttachmentDownloadError) throw error;
+      throw new AttachmentDownloadError(0, "附件下载失败");
+    }
+  }
+
+  private async readBytes(
+    url: string,
+    headers: Record<string, string>,
+  ): Promise<{ status: number; headers: Record<string, string>; bytes: Uint8Array }> {
+    if (this.http.requestBinary) {
+      const response = await this.http.requestBinary({ method: "GET", url, headers });
+      return { status: response.status, headers: lowerCaseHeaders(response.headers), bytes: response.bytes };
+    }
+    const response = await this.http.request({ method: "GET", url, headers });
+    return {
+      status: response.status,
+      headers: lowerCaseHeaders(response.headers),
+      bytes: new TextEncoder().encode(response.body),
     };
   }
 
@@ -381,7 +479,33 @@ function pageObjectToNode(raw: any): FlowNode {
     node.title = titleFromProperties(raw?.properties, "未命名");
   }
   node.inTrash = raw?.in_trash === true;
+  const files = filesFromProperties(raw?.properties, node.id);
+  if (files.length) node.files = files;
   return node;
+}
+
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+const MEDIA_BLOCK_TYPES = new Set(["image", "file", "audio", "video"]);
+const SKIP_BLOCK_WALK = new Set(["child_page", "child_database", "child_mind_map", "link_to_page", "link_page", "folder"]);
+
+function isHttpOk(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
+function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new AttachmentDownloadError(0, "附件下载超时")), ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }
 
 function asPageType(value: unknown): PageType {

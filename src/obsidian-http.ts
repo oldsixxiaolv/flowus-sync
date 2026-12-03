@@ -25,5 +25,27 @@ export function createObsidianHttp(): HttpClient {
         throw new Error("网络请求失败，无法连接 api.flowus.cn。请检查网络后重试。");
       }
     },
+    async requestBinary(input) {
+      try {
+        const response = await requestUrl({
+          url: input.url,
+          method: input.method,
+          headers: input.headers,
+          throw: false,
+        });
+        const headers: Record<string, string> = {};
+        for (const [key, value] of Object.entries(response.headers ?? {})) {
+          headers[key] = Array.isArray(value) ? value.join(",") : String(value);
+        }
+        const buffer = response.arrayBuffer;
+        return {
+          status: response.status,
+          headers,
+          bytes: buffer ? new Uint8Array(buffer) : new Uint8Array(),
+        };
+      } catch {
+        throw new Error("网络请求失败，无法下载附件。请检查网络后重试。");
+      }
+    },
   };
 }

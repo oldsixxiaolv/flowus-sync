@@ -1,8 +1,17 @@
 import { FlowUsApiError, EXPORT_DISABLED_MESSAGE, MISSING_READ_SCOPE_MESSAGE } from "../api/errors";
+import {
+  materializePage,
+  noteIsCurrent,
+  relocateManagedFiles,
+  removeStaleAttachments,
+  renderLinkedDatabase,
+  cellsWithFiles,
+  type AttachmentContext,
+} from "./attachments";
 import { buildNote, inspectNote, type InspectedNote } from "./frontmatter";
 import type { DatabaseSnapshot, FlowNode, FlowUsSource, NoteStore, SyncResult } from "./model";
 import { dirnamePosix, isInsideDest, joinPosix, sanitizeDest, sanitizeSegment, splitRootIds, stemOf } from "./paths";
-import { renderDatabase, renderRecord, wikiLink } from "./render";
+import { renderRecord, wikiLink } from "./render";
 
 const MAX_NODES = 20_000;
 
@@ -51,6 +60,7 @@ export async function runSync(input: {
       if (node.cells && !existing.cells) existing.cells = node.cells;
       if (node.isRecord) existing.isRecord = true;
       if (node.title && existing.title === "未命名") existing.title = node.title;
+      if (node.files?.length && !existing.files?.length) existing.files = node.files;
       if (node.hasChildren && !existing.hasChildren) {
         existing.hasChildren = true;
         if (visited.has(existing.id)) {
@@ -164,6 +174,24 @@ export async function runSync(input: {
   let unchanged = 0;
   let skippedLocal = 0;
   const syncedAt = now();
+  const attachmentCtx: AttachmentContext = {
+    source: input.source,
+    store: input.store,
+    dest,
+    cache: new Map(),
+    names: new Map(),
+    onProgress: progress,
+    downloaded: { count: 0 },
+  };
+  let attachmentWarningCount = 0;
+  let hiddenAttachmentWarnings = 0;
+  const pushAttachmentWarnings = (incoming: string[]) => {
+    for (const warning of incoming) {
+      if (attachmentWarningCount < 3) warnings.push(warning);
+      else hiddenAttachmentWarnings += 1;
+      attachmentWarningCount += 1;
+    }
+  };
 
   for (const node of nodes.values()) {
     const path = paths.get(node.id);
@@ -177,13 +205,7 @@ export async function runSync(input: {
       continue;
     }
 
-    const metadataFresh =
-      node.pageType !== "database" &&
-      existing &&
-      existing.path === path &&
-      !!node.lastEditedTime &&
-      existing.remoteLastEdited === node.lastEditedTime;
-    if (metadataFresh) {
+    if (node.pageType !== "database" && noteIsCurrent(existing, node, path)) {
       unchanged += 1;
       continue;
     }
@@ -191,26 +213,37 @@ export async function runSync(input: {
     progress(`正在写入：${node.title}`);
     let body = "";
     let freshRemote = false;
+    let managed = existing?.managedFiles ?? [];
+    let incomplete = false;
     try {
       if (node.pageType === "database") {
         const snapshot = databases.get(node.id);
-        body = snapshot
-          ? renderDatabase({
-              title: node.title,
-              description: snapshot.description,
-              columns: snapshot.columns,
-              rows: snapshot.rows.map((row) => ({ id: row.id, title: row.title, cells: row.cells })),
-              linkFor: (rowId, title) => {
-                const rowPath = paths.get(rowId);
-                return rowPath ? wikiLink(rowPath, title) : null;
-              },
-            })
-          : `未能读取多维表「${node.title}」的记录。`;
+        if (!snapshot) {
+          body = `未能读取多维表「${node.title}」的记录。`;
+        } else {
+          const linked = await renderLinkedDatabase({
+            ctx: attachmentCtx,
+            database: node,
+            snapshot,
+            paths,
+            existingById,
+            linkFor: (rowId, title) => {
+              const rowPath = paths.get(rowId);
+              return rowPath ? wikiLink(rowPath, title) : null;
+            },
+          });
+          body = linked.body;
+          managed = linked.managed;
+          incomplete = linked.incomplete;
+          pushAttachmentWarnings(linked.warnings);
+        }
       } else if (node.pageType === "mind_map") {
         body = await input.source.readMindMap(node.id);
         freshRemote = true;
-      } else if (existing && existing.remoteLastEdited === node.lastEditedTime && existing.path !== path) {
-        body = existing.body;
+      } else if (existing?.attachmentsReady && existing.remoteLastEdited === node.lastEditedTime && existing.path !== path) {
+        const moved = await relocateManagedFiles(input.store, existing.path, path, existing.body, existing.managedFiles, dest);
+        body = moved.body;
+        managed = moved.managed;
       } else {
         const markdown = await input.source.readMarkdown(node.id);
         freshRemote = true;
@@ -227,9 +260,26 @@ export async function runSync(input: {
       }
     }
 
-    if (node.isRecord && node.cells && freshRemote) {
-      body = renderRecord(node.cells, body);
+    if (freshRemote && node.pageType !== "mind_map") {
+      const attached = await materializePage({
+        ctx: attachmentCtx,
+        node,
+        notePath: path,
+        body,
+        previousManaged: existing?.managedFiles ?? [],
+        reuse: false,
+        tabular: Boolean(node.isRecord && node.cells),
+      });
+      body = attached.body;
+      managed = attached.managed;
+      incomplete = attached.incomplete;
+      pushAttachmentWarnings(attached.warnings);
+      if (node.isRecord && node.cells) {
+        body = renderRecord(cellsWithFiles(node.cells, attached.entries, path), body);
+      }
     }
+
+    await removeStaleAttachments(input.store, existing?.managedFiles ?? [], managed, [path, existing?.path ?? ""], dest);
 
     const content = buildNote(
       {
@@ -240,6 +290,8 @@ export async function runSync(input: {
         flowus_parent: node.parentId ?? "workspace",
         flowus_last_edited: node.lastEditedTime,
         ...(node.icon ? { flowus_icon: node.icon } : {}),
+        ...(incomplete ? {} : { flowus_attachments: "1" }),
+        ...(managed.length ? { flowus_managed: [...managed].sort().join("\n") } : {}),
       },
       body,
       syncedAt,
@@ -255,10 +307,13 @@ export async function runSync(input: {
     else created += 1;
   }
 
+  if (hiddenAttachmentWarnings) warnings.push(`另有 ${hiddenAttachmentWarnings} 个附件未下载。`);
+
   await input.store.cleanupEmptyDirs(dest);
   const failed = errors.length;
-  const summary = buildSummary({ created, updated, unchanged, skippedLocal, failed, errors, warnings });
-  return { created, updated, unchanged, skippedLocal, failed, errors, summary };
+  const attachments = attachmentCtx.downloaded.count;
+  const summary = buildSummary({ created, updated, unchanged, skippedLocal, failed, attachments, errors, warnings });
+  return { created, updated, unchanged, skippedLocal, failed, errors, attachments, summary };
 }
 
 function assignPaths(
@@ -356,10 +411,12 @@ function buildSummary(stats: {
   unchanged: number;
   skippedLocal: number;
   failed: number;
+  attachments: number;
   errors: string[];
   warnings: string[];
 }): string {
   let summary = `FlowUs 同步完成：新增 ${stats.created}，更新 ${stats.updated}，未变化 ${stats.unchanged}，本地修改已跳过 ${stats.skippedLocal}，失败 ${stats.failed}。`;
+  if (stats.attachments) summary += ` 已下载附件 ${stats.attachments} 个。`;
   if (stats.skippedLocal) summary += " 本地改过的笔记没有被覆盖。";
   if (stats.warnings.length) summary += ` ${stats.warnings.join(" ")}`;
   if (stats.errors.length) summary += ` ${stats.errors.slice(0, 3).join(" ")}`;

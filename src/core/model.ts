@@ -2,6 +2,31 @@ export type PageType = "page" | "folder" | "database" | "mind_map";
 
 export type ResourceScope = "workspace" | "pages";
 
+export type RemoteFileKind = "image" | "file" | "audio" | "video";
+
+/** A downloadable FlowUs file, image, audio, or video. */
+export interface RemoteFile {
+  key: string;
+  blockId: string | null;
+  source: "block" | "markdown" | "property";
+  /** Temporary FlowUs file. External URLs must not receive the API token. */
+  internal: boolean;
+  kind: RemoteFileKind;
+  name: string;
+  url: string;
+  caption: string;
+  contentType: string | null;
+  size: number | null;
+  /** URL strings and path identities used to rewrite markdown. */
+  identities: string[];
+  column?: string;
+}
+
+export interface MediaListing {
+  files: RemoteFile[];
+  truncated: boolean;
+}
+
 export interface FlowNode {
   id: string;
   title: string;
@@ -14,6 +39,7 @@ export interface FlowNode {
   inTrash: boolean;
   isRecord: boolean;
   cells?: Record<string, string>;
+  files?: RemoteFile[];
 }
 
 export interface DatabaseSnapshot {
@@ -48,6 +74,16 @@ export interface FlowUsSource {
   readMarkdown(pageId: string): Promise<string>;
   readMindMap(pageId: string): Promise<string>;
   readDatabase(databaseId: string): Promise<DatabaseSnapshot>;
+  /** Direct children that are image, file, audio, or video blocks. Block calls use the API budget. */
+  listMedia?(pageId: string): Promise<MediaListing>;
+  /** Re-read one block to obtain a fresh temporary URL. */
+  refreshMedia?(blockId: string): Promise<RemoteFile | null>;
+  /**
+   * Download file bytes from a temporary or external URL.
+   * This must not go through the FlowUs JSON rate budget.
+   * authenticatedRetry sends the bearer token only after a 401/403, and only when the caller allows it.
+   */
+  download?(url: string, options?: { authenticatedRetry?: boolean }): Promise<Uint8Array>;
 }
 
 export interface StoredFile {
@@ -61,6 +97,9 @@ export interface NoteStore {
   remove(path: string): Promise<void>;
   ensureFolder(path: string): Promise<void>;
   cleanupEmptyDirs(destFolder: string): Promise<void>;
+  writeBinary(path: string, bytes: Uint8Array): Promise<void>;
+  readBinary(path: string): Promise<Uint8Array | null>;
+  exists(path: string): Promise<boolean>;
 }
 
 export interface SyncResult {
@@ -70,5 +109,7 @@ export interface SyncResult {
   skippedLocal: number;
   failed: number;
   errors: string[];
+  /** Files actually written during this run. Reused attachments are not counted. */
+  attachments: number;
   summary: string;
 }

@@ -5,6 +5,16 @@ export interface HttpClient {
     headers: Record<string, string>;
     body?: string;
   }): Promise<{ status: number; headers: Record<string, string>; body: string }>;
+  /**
+   * Binary GET that does not pass through the JSON API budget.
+   * Used for temporary file URLs. Optional so older test doubles keep working;
+   * the Obsidian client always provides it.
+   */
+  requestBinary?(input: {
+    method: "GET";
+    url: string;
+    headers: Record<string, string>;
+  }): Promise<{ status: number; headers: Record<string, string>; bytes: Uint8Array }>;
 }
 
 export const API_ORIGIN = "https://api.flowus.cn";
