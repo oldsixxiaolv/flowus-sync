@@ -1,8 +1,8 @@
 {
   "name": "flowus-sync",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "把 FlowUs 已授权的页面单向同步为 Obsidian Markdown",
+  "description": "把 FlowUs 已授权的页面单向同步为 Obsidian Markdown，并下载图片和附件",
   "license": "MIT",
   "scripts": {
     "dev": "node esbuild.config.mjs",

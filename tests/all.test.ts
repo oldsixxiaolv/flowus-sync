@@ -7,8 +7,9 @@ import { allowsWorkspaceDirectory } from "../src/api/scope";
 import { FLOWUS_RATE, RequestBudget, retryDelayMs, type Clock } from "../src/core/budget";
 import { runSync } from "../src/core/engine";
 import { buildNote, inspectNote, parseFrontmatter } from "../src/core/frontmatter";
-import type { DatabaseSnapshot, FlowNode, FlowUsSource, Identity, NoteStore, StoredFile } from "../src/core/model";
-import { sanitizeDest, splitRootIds } from "../src/core/paths";
+import type { DatabaseSnapshot, FlowNode, FlowUsSource, Identity, NoteStore, RemoteFile, StoredFile } from "../src/core/model";
+import { MAX_ATTACHMENT_BYTES, attachmentDir, buildAttachmentName, mediaFromBlock, placeFilesInMarkdown } from "../src/core/attachments";
+import { isInsideDest, joinPosix, sanitizeDest, splitRootIds } from "../src/core/paths";
 import { mindMapToMarkdown, propertyToText } from "../src/core/render";
 
 class ManualClock implements Clock {
@@ -23,9 +24,10 @@ class ManualClock implements Clock {
 
 class MemoryStore implements NoteStore {
   files = new Map<string, string>();
+  binaries = new Map<string, Uint8Array>();
   async list(destFolder: string): Promise<StoredFile[]> {
     return [...this.files.entries()]
-      .filter(([path]) => path === destFolder || path.startsWith(`${destFolder}/`))
+      .filter(([path]) => (path === destFolder || path.startsWith(`${destFolder}/`)) && path.endsWith(".md"))
       .map(([path, content]) => ({ path, content }));
   }
   async write(path: string, content: string): Promise<void> {
@@ -33,9 +35,20 @@ class MemoryStore implements NoteStore {
   }
   async remove(path: string): Promise<void> {
     this.files.delete(path);
+    this.binaries.delete(path);
   }
   async ensureFolder(): Promise<void> {}
   async cleanupEmptyDirs(): Promise<void> {}
+  async writeBinary(path: string, bytes: Uint8Array): Promise<void> {
+    this.binaries.set(path, Uint8Array.from(bytes));
+  }
+  async readBinary(path: string): Promise<Uint8Array | null> {
+    const found = this.binaries.get(path);
+    return found ? Uint8Array.from(found) : null;
+  }
+  async exists(path: string): Promise<boolean> {
+    return this.files.has(path) || this.binaries.has(path);
+  }
 }
 
 function node(partial: Pick<FlowNode, "id" | "title" | "pageType"> & Partial<FlowNode>): FlowNode {
@@ -79,6 +92,8 @@ class TreeSource implements FlowUsSource {
   markdown = new Map<string, string>();
   childError: { id: string; error: Error } | null = null;
   info = identity();
+  media: RemoteFile[] = [];
+  binaryDownloads: string[] = [];
 
   async identify(): Promise<Identity> {
     this.identified += 1;
@@ -108,6 +123,16 @@ class TreeSource implements FlowUsSource {
     const found = this.databases.get(databaseId);
     if (!found) throw new FlowUsApiError(404, "not_found", "找不到多维表");
     return found;
+  }
+  async listMedia(): Promise<{ files: RemoteFile[]; truncated: boolean }> {
+    return { files: this.media, truncated: false };
+  }
+  async refreshMedia(blockId: string): Promise<RemoteFile | null> {
+    return this.media.find((file) => file.blockId === blockId) ?? null;
+  }
+  async download(url: string): Promise<Uint8Array> {
+    this.binaryDownloads.push(url);
+    return new Uint8Array([1, 2, 3, 4]);
   }
 }
 
@@ -618,6 +643,453 @@ test("current page sync refuses notes outside the destination folder", async () 
   assert.equal(source.identified, 0);
 });
 
+test("markdown rewrite uses local links and leaves fenced examples alone", () => {
+  const image = remoteFile({
+    key: "11111111-1111-4111-8111-111111111111",
+    blockId: "11111111-1111-4111-8111-111111111111",
+    url: "https://cdn.flowus.cn/bucket/photo.png?sig=old",
+    kind: "image",
+    name: "示意图",
+    caption: "示意图",
+    contentType: "image/png",
+    identities: ["https://cdn.flowus.cn/bucket/photo.png?sig=old", "https://cdn.flowus.cn/bucket/photo.png"],
+  });
+  const missing = remoteFile({
+    key: "22222222-2222-4222-8222-222222222222",
+    url: "https://cdn.flowus.cn/bucket/missing.pdf",
+    kind: "file",
+    name: "说明.pdf",
+    caption: "说明",
+    identities: ["https://cdn.flowus.cn/bucket/missing.pdf"],
+  });
+  const placed = placeFilesInMarkdown(
+    ["正文", "", "![示意图](https://cdn.flowus.cn/bucket/photo.png?sig=old)", "", "<!-- image https://cdn.flowus.cn/bucket/photo.png?sig=old -->", "", "```", "https://cdn.flowus.cn/bucket/photo.png?sig=old", "```", "", "[说明](https://cdn.flowus.cn/bucket/missing.pdf)"].join("\n"),
+    [
+      { file: image, vaultPath: "FlowUs/需求 attachments/11111111-示意图.png", ok: true, reason: "", keptPrevious: false, downloaded: true },
+      { file: missing, vaultPath: "FlowUs/需求 attachments/22222222-说明.pdf", ok: false, reason: "链接无效或已过期", keptPrevious: false, downloaded: false },
+    ],
+    "FlowUs/需求.md",
+  );
+  assert.match(placed.body, /!\[示意图\]\(<需求 attachments\/11111111-示意图\.png>\)/);
+  assert.equal(placed.body.includes("<!-- image"), false);
+  assert.match(placed.body, /```\nhttps:\/\/cdn\.flowus\.cn\/bucket\/photo\.png\?sig=old\n```/);
+  assert.match(placed.body, /未能下载附件「说明」（链接无效或已过期）。原链接：https:\/\/cdn\.flowus\.cn\/bucket\/missing\.pdf/);
+});
+
+test("attachment filenames stay inside the sync folder", () => {
+  const used = new Set<string>();
+  const name = buildAttachmentName(
+    remoteFile({ key: "abcdef123456", name: "../../secret.txt", url: "https://cdn.flowus.cn/secret.txt", kind: "file" }),
+    used,
+  );
+  assert.equal(name.includes("/"), false);
+  assert.equal(name.includes(".."), false);
+  const full = joinPosix(attachmentDir("FlowUs/需求.md"), name);
+  assert.equal(isInsideDest(full, "FlowUs"), true);
+});
+
+test("image and audio blocks keep temporary file urls", () => {
+  const audio = mediaFromBlock({
+    id: "33333333-3333-4333-8333-333333333333",
+    type: "audio",
+    in_trash: false,
+    audio: { type: "file", file: { url: "https://cdn.flowus.cn/a.mp3?sig=1", content_type: "audio/mpeg", oss_name: "bucket/a.mp3" } },
+  });
+  assert.equal(audio?.kind, "audio");
+  assert.equal(audio?.internal, true);
+  assert.equal(audio?.url, "https://cdn.flowus.cn/a.mp3?sig=1");
+  assert.equal(mediaFromBlock({ id: "33333333-3333-4333-8333-333333333333", type: "paragraph", paragraph: { rich_text: [] } }), null);
+});
+
+test("image and file blocks are downloaded and linked locally", async () => {
+  const token = "test-token-0123456789";
+  const calls: string[] = [];
+  const { client } = attachmentClient(token, calls, (input) => {
+    if (input.method === "BIN") {
+      assert.equal(input.headers.Authorization, undefined);
+      const bytes = input.url.endsWith("photo.png?sig=1") ? new Uint8Array([1, 2, 3, 4]) : new Uint8Array([5, 6, 7, 8]);
+      return { status: 200, bytes };
+    }
+    return pageRoutes(input.url, {
+      markdown: ["# 需求", "", "![示意图](https://cdn.flowus.cn/bucket/photo.png?sig=1)", "", "```", "https://cdn.flowus.cn/bucket/photo.png?sig=1", "```"].join("\n"),
+      blocks: [imageBlock("https://cdn.flowus.cn/bucket/photo.png?sig=1"), fileBlock()],
+    });
+  });
+  const store = new MemoryStore();
+  const result = await runSync({
+    source: client,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
+  });
+  assert.equal(result.failed, 0);
+  assert.equal(result.attachments, 2);
+  const note = store.files.get("FlowUs/需求.md") ?? "";
+  assert.match(note, /!\[示意图\]\(<需求 attachments\/11111111-示意图\.png>\)/);
+  assert.doesNotMatch(note, /!\[示意图\]\(https:/);
+  assert.match(note, /\[规格\.pdf\]\(<需求 attachments\/22222222-规格\.pdf>\)/);
+  assert.match(note, /```\nhttps:\/\/cdn\.flowus\.cn\/bucket\/photo\.png\?sig=1\n```/);
+  assert.deepEqual(store.binaries.get("FlowUs/需求 attachments/11111111-示意图.png"), new Uint8Array([1, 2, 3, 4]));
+  assert.deepEqual(store.binaries.get("FlowUs/需求 attachments/22222222-规格.pdf"), new Uint8Array([5, 6, 7, 8]));
+  assert.equal(note.includes(token), false);
+  assertNoMutations(calls);
+});
+
+test("expired file url is refreshed once and retried with the bearer token", async () => {
+  const token = "test-token-0123456789";
+  const calls: string[] = [];
+  const auths: Array<string | undefined> = [];
+  const expired = "https://cdn.flowus.cn/bucket/photo.png?sig=expired";
+  const fresh = "https://cdn.flowus.cn/bucket/photo.png?sig=fresh";
+  const { client } = attachmentClient(token, calls, (input) => {
+    if (input.method === "BIN") {
+      auths.push(input.headers.Authorization);
+      if (input.url === expired) return { status: 403, bytes: new TextEncoder().encode(token) };
+      if (input.url === fresh) return { status: 200, bytes: new Uint8Array([9, 9, 9]) };
+      throw new Error(`意外下载 ${input.url}`);
+    }
+    const path = new URL(input.url).pathname;
+    if (path === `/v2/blocks/11111111-1111-4111-8111-111111111111`) return { status: 200, json: imageBlock(fresh) };
+    return pageRoutes(input.url, { markdown: "正文", blocks: [imageBlock(expired)] });
+  });
+  const store = new MemoryStore();
+  const result = await runSync({
+    source: client,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
+  });
+  assert.equal(result.failed, 0);
+  assert.equal(result.attachments, 1);
+  assert.deepEqual(auths, [undefined, `Bearer ${token}`, undefined]);
+  const note = store.files.get("FlowUs/需求.md") ?? "";
+  assert.match(note, /!\[示意图\]\(<需求 attachments\/11111111-示意图\.png>\)/);
+  assert.equal(note.includes("sig=expired"), false);
+  assert.equal(note.includes(token), false);
+  assert.equal(result.summary.includes(token), false);
+  assert.equal(store.binaries.get("FlowUs/需求 attachments/11111111-示意图.png")?.length, 3);
+  assertNoMutations(calls);
+});
+
+test("a failed attachment does not abort the page", async () => {
+  const calls: string[] = [];
+  const { client } = attachmentClient("test-token-0123456789", calls, (input) => {
+    if (input.method === "BIN") return { status: 404, bytes: new Uint8Array() };
+    const path = new URL(input.url).pathname;
+    if (path === "/v2/blocks/11111111-1111-4111-8111-111111111111") {
+      return { status: 200, json: imageBlock("https://cdn.flowus.cn/bucket/photo.png?sig=missing") };
+    }
+    return pageRoutes(input.url, { markdown: "正文还在", blocks: [imageBlock("https://cdn.flowus.cn/bucket/photo.png?sig=missing")] });
+  });
+  const store = new MemoryStore();
+  const result = await runSync({
+    source: client,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
+  });
+  assert.equal(result.failed, 0);
+  assert.equal(result.created, 1);
+  const note = store.files.get("FlowUs/需求.md") ?? "";
+  assert.match(note, /正文还在/);
+  assert.match(note, /未能下载附件「示意图」/);
+  assert.match(note, /https:\/\/cdn\.flowus\.cn\/bucket\/photo\.png\?sig=missing/);
+  assert.match(result.summary, /下载失败/);
+  assert.equal(store.binaries.size, 0);
+  assertNoMutations(calls);
+});
+
+test("external file 403 does not send the bearer token", async () => {
+  const calls: string[] = [];
+  const auths: Array<string | undefined> = [];
+  const { client } = attachmentClient("test-token-0123456789", calls, (input) => {
+    if (input.method === "BIN") {
+      auths.push(input.headers.Authorization);
+      return { status: 403, bytes: new Uint8Array() };
+    }
+    if (new URL(input.url).pathname === "/v2/blocks/11111111-1111-4111-8111-111111111111") {
+      return { status: 200, json: externalImage() };
+    }
+    return pageRoutes(input.url, { markdown: "正文", blocks: [externalImage()] });
+  });
+  const store = new MemoryStore();
+  const result = await runSync({
+    source: client,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
+  });
+  assert.equal(result.failed, 0);
+  assert.deepEqual(auths, [undefined]);
+  const note = store.files.get("FlowUs/需求.md") ?? "";
+  assert.match(note, /正文/);
+  assert.match(note, /未能下载附件/);
+  assert.match(note, /https:\/\/example\.com\/pic\.png/);
+  assertNoMutations(calls);
+});
+
+test("oversized attachments are skipped without failing the page", async () => {
+  const calls: string[] = [];
+  const huge = imageBlock("https://cdn.flowus.cn/bucket/huge.mp4?sig=1");
+  huge.image.file.size = MAX_ATTACHMENT_BYTES + 1;
+  huge.image.file.content_type = "video/mp4";
+  const { client } = attachmentClient("test-token-0123456789", calls, (input) => {
+    if (input.method === "BIN") throw new Error("不应下载超限文件");
+    return pageRoutes(input.url, { markdown: "正文", blocks: [huge] });
+  });
+  const store = new MemoryStore();
+  const result = await runSync({
+    source: client,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
+  });
+  assert.equal(result.failed, 0);
+  assert.equal(result.attachments, 0);
+  assert.match(store.files.get("FlowUs/需求.md") ?? "", /正文/);
+  assert.match(result.summary, /20MB/);
+  assertNoMutations(calls);
+});
+
+test("database file properties download next to the record", async () => {
+  const calls: string[] = [];
+  const { client } = attachmentClient("test-token-0123456789", calls, (input) => {
+    if (input.method === "BIN") return { status: 200, bytes: new Uint8Array([4, 4, 4, 4]) };
+    const path = new URL(input.url).pathname;
+    if (path === `/v2/pages/${DB}`) return { status: 404, json: { code: "not_found", message: "not a page" } };
+    if (path === `/v2/databases/${DB}`) return { status: 200, json: databaseObject() };
+    if (path === `/v2/databases/${DB}/query`) return { status: 200, json: { object: "list", results: [fileRecord()], next_cursor: null, has_more: false } };
+    if (path === `/v2/pages/${ROW}/content/markdown`) {
+      return { status: 200, json: { object: "markdown", page_id: ROW, markdown: "记录正文", last_edited_time: "2026-04-04T00:00:00.000Z" } };
+    }
+    if (path === `/v2/blocks/${ROW}/children` || path === "/v2/pages") {
+      return { status: 200, json: { object: "list", results: [], next_cursor: null, has_more: false } };
+    }
+    if (path === "/v2/users/me") return { status: 200, headers: { "x-resource-scope": "pages" }, json: bot() };
+    if (path === "/v2/workspace") return { status: 200, json: workspace("pages") };
+    throw new Error(`意外请求 ${input.method} ${path}`);
+  });
+  const store = new MemoryStore();
+  const result = await runSync({
+    source: client,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "page", pageId: DB, anchorPath: "FlowUs/任务.md" },
+  });
+  assert.equal(result.failed, 0);
+  assert.equal(result.attachments, 1);
+  const recordNote = store.files.get("FlowUs/任务/记录.md") ?? "";
+  const databaseNote = store.files.get("FlowUs/任务.md") ?? "";
+  assert.match(recordNote, /eeeeeeee-规格\.pdf/);
+  assert.match(databaseNote, /eeeeeeee-规格\.pdf/);
+  assert.equal(store.binaries.has("FlowUs/任务/记录 attachments/eeeeeeee-规格.pdf"), true);
+  assertNoMutations(calls);
+});
+
+test("re-sync drops unreferenced attachments and keeps user files", async () => {
+  const source = new TreeSource();
+  const page = node({ id: PAGE, title: "需求", pageType: "page", lastEditedTime: "2026-04-02T00:00:00.000Z" });
+  source.roots = [page];
+  source.markdown.set(PAGE, "正文");
+  source.media = [
+    remoteFile({
+      key: "11111111-1111-4111-8111-111111111111",
+      blockId: "11111111-1111-4111-8111-111111111111",
+      url: "https://cdn.flowus.cn/bucket/photo.png",
+      kind: "image",
+      name: "photo.png",
+      caption: "图",
+      identities: ["https://cdn.flowus.cn/bucket/photo.png"],
+    }),
+  ];
+  const store = new MemoryStore();
+  const first = await syncTree(source, store);
+  assert.equal(first.attachments, 1);
+  const synced = [...store.binaries.keys()];
+  assert.equal(synced.length, 1);
+  const userPath = `${attachmentDir("FlowUs/需求.md")}/my-note.txt`;
+  await store.writeBinary(userPath, new TextEncoder().encode("mine"));
+  source.media = [];
+  page.lastEditedTime = "2026-04-03T00:00:00.000Z";
+  source.markdown.set(PAGE, "正文更新");
+  const second = await syncTree(source, store);
+  assert.equal(second.failed, 0);
+  assert.equal(store.binaries.has(synced[0] ?? ""), false);
+  assert.equal(new TextDecoder().decode(store.binaries.get(userPath)), "mine");
+  assert.match(store.files.get("FlowUs/需求.md") ?? "", /正文更新/);
+});
+
+function remoteFile(partial: Partial<RemoteFile> & Pick<RemoteFile, "key" | "url" | "kind">): RemoteFile {
+  return {
+    blockId: null,
+    source: "block",
+    internal: true,
+    name: "file.bin",
+    caption: "",
+    contentType: null,
+    size: null,
+    identities: [partial.url],
+    ...partial,
+  };
+}
+
+function attachmentClient(
+  token: string,
+  calls: string[],
+  handle: (input: { method: string; url: string; headers: Record<string, string> }) => {
+    status: number;
+    headers?: Record<string, string>;
+    json?: unknown;
+    bytes?: Uint8Array;
+  },
+) {
+  const http: HttpClient = {
+    async request(input) {
+      calls.push(`${input.method} ${input.url}`);
+      const response = handle({ method: input.method, url: input.url, headers: input.headers });
+      return { status: response.status, headers: response.headers ?? {}, body: JSON.stringify(response.json ?? {}) };
+    },
+    async requestBinary(input) {
+      calls.push(`BIN ${input.url}`);
+      const response = handle({ method: "BIN", url: input.url, headers: input.headers });
+      return { status: response.status, headers: response.headers ?? {}, bytes: response.bytes ?? new Uint8Array() };
+    },
+  };
+  return { client: quietClient(http, token) };
+}
+
+function pageRoutes(
+  url: string,
+  page: { markdown: string; blocks: unknown[] },
+): { status: number; headers?: Record<string, string>; json: unknown } {
+  const path = new URL(url).pathname;
+  if (path === "/v2/users/me") return { status: 200, headers: { "x-resource-scope": "pages" }, json: bot() };
+  if (path === "/v2/workspace") return { status: 200, json: workspace("pages") };
+  if (path === `/v2/pages/${PAGE}/content/markdown`) {
+    return { status: 200, json: { object: "markdown", page_id: PAGE, markdown: page.markdown, last_edited_time: "2026-04-02T00:00:00.000Z" } };
+  }
+  if (path === `/v2/pages/${PAGE}`) return { status: 200, json: pageObject(PAGE, "需求") };
+  if (path === "/v2/pages") return { status: 200, json: { object: "list", results: [], next_cursor: null, has_more: false } };
+  if (path === `/v2/blocks/${PAGE}/children`) {
+    return { status: 200, json: { object: "list", results: page.blocks, next_cursor: null, has_more: false } };
+  }
+  throw new Error(`意外请求 ${path}`);
+}
+
+function pageObject(id: string, title: string) {
+  return {
+    object: "page",
+    id,
+    parent: { type: "workspace", workspace: true },
+    in_trash: false,
+    url: `https://flowus.cn/${id}`,
+    last_edited_time: "2026-04-02T00:00:00.000Z",
+    properties: { title: { type: "title", title: [{ plain_text: title }] } },
+  };
+}
+
+function imageBlock(url: string) {
+  return {
+    object: "block",
+    id: "11111111-1111-4111-8111-111111111111",
+    type: "image",
+    has_children: false,
+    in_trash: false,
+    image: {
+      type: "file",
+      file: { url, expiry_time: "2026-04-02T01:00:00.000Z", content_type: "image/png", size: 4, oss_name: "bucket/photo.png" },
+      caption: [{ plain_text: "示意图" }],
+    },
+  };
+}
+
+function fileBlock() {
+  return {
+    object: "block",
+    id: "22222222-2222-4222-8222-222222222222",
+    type: "file",
+    has_children: false,
+    in_trash: false,
+    file: {
+      type: "file",
+      file: { url: "https://cdn.flowus.cn/bucket/spec.pdf?sig=1", expiry_time: "2026-04-02T01:00:00.000Z", content_type: "application/pdf", size: 4 },
+      caption: [{ plain_text: "规格.pdf" }],
+    },
+  };
+}
+
+function externalImage() {
+  return {
+    object: "block",
+    id: "11111111-1111-4111-8111-111111111111",
+    type: "image",
+    has_children: false,
+    in_trash: false,
+    image: { type: "external", external: { url: "https://example.com/pic.png" }, caption: [{ plain_text: "外链" }] },
+  };
+}
+
+function databaseObject() {
+  return {
+    object: "database",
+    id: DB,
+    title: [{ plain_text: "任务" }],
+    description: [],
+    url: "https://flowus.cn/db",
+    last_edited_time: "2026-04-03T00:00:00.000Z",
+    properties: {
+      名称: { id: "title", type: "title", name: "名称" },
+      附件: { id: "files", type: "files", name: "附件" },
+    },
+  };
+}
+
+function fileRecord() {
+  return {
+    object: "page",
+    id: ROW,
+    page_type: "page",
+    parent: { type: "database_id", database_id: DB },
+    in_trash: false,
+    url: `https://flowus.cn/${ROW}`,
+    last_edited_time: "2026-04-04T00:00:00.000Z",
+    properties: {
+      名称: { type: "title", title: [{ plain_text: "记录" }] },
+      附件: {
+        type: "files",
+        files: [{ name: "规格.pdf", type: "file", file: { url: "https://cdn.flowus.cn/bucket/spec.pdf", expiry_time: "2026-04-04T01:00:00.000Z" } }],
+      },
+    },
+  };
+}
+
+function assertNoMutations(calls: string[]) {
+  assert.equal(calls.some((call) => call.includes("upload-url")), false);
+  assert.equal(calls.some((call) => call.startsWith("PUT ") || call.startsWith("PATCH ") || call.startsWith("DELETE ")), false);
+}
+
+function quietClient(http: HttpClient, token = "test-token-0123456789"): FlowUsClient {
+  const clock = new ManualClock();
+  return new FlowUsClient({
+    http,
+    token,
+    clock,
+    budget: new RequestBudget({ clock, minGapMs: 0, limit: 1000, windowMs: 60_000, maxConcurrent: 4 }),
+  });
+}
+
 function record(id: string, title: string) {
   return {
     object: "page",
@@ -692,14 +1164,4 @@ function scriptedHttp(
       return { status: response.status, headers: response.headers ?? {}, body: JSON.stringify(response.json) };
     },
   };
-}
-
-function quietClient(http: HttpClient): FlowUsClient {
-  const clock = new ManualClock();
-  return new FlowUsClient({
-    http,
-    token: "test-token-0123456789",
-    clock,
-    budget: new RequestBudget({ clock, minGapMs: 0, limit: 1000, windowMs: 60_000, maxConcurrent: 4 }),
-  });
 }

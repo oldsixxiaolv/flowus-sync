@@ -37,6 +37,32 @@ export class ObsidianNoteStore implements NoteStore {
     if (existing instanceof TFile) await this.vault.delete(existing);
   }
 
+  async writeBinary(path: string, bytes: Uint8Array): Promise<void> {
+    const normalized = normalizePath(path);
+    const folder = dirnamePosix(normalized);
+    if (folder) await this.ensureFolder(folder);
+    const data = toArrayBuffer(bytes);
+    const existing = this.vault.getAbstractFileByPath(normalized);
+    if (existing instanceof TFile) {
+      await this.vault.modifyBinary(existing, data);
+      return;
+    }
+    if (existing) {
+      throw new Error(`无法写入「${normalized}」，这个路径已被其他类型的文件占用。`);
+    }
+    await this.vault.createBinary(normalized, data);
+  }
+
+  async readBinary(path: string): Promise<Uint8Array | null> {
+    const existing = this.vault.getAbstractFileByPath(normalizePath(path));
+    if (!(existing instanceof TFile)) return null;
+    return new Uint8Array(await this.vault.readBinary(existing));
+  }
+
+  async exists(path: string): Promise<boolean> {
+    return this.vault.getAbstractFileByPath(normalizePath(path)) instanceof TFile;
+  }
+
   async ensureFolder(path: string): Promise<void> {
     const normalized = normalizePath(path);
     if (!normalized) return;
@@ -62,6 +88,12 @@ export class ObsidianNoteStore implements NoteStore {
       if (folder.children.length === 0) await this.vault.delete(folder);
     }
   }
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
 }
 
 function deepestFirst(folder: TFolder): TFolder[] {

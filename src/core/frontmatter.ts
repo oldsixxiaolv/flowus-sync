@@ -8,6 +8,8 @@ const KEY_ORDER = [
   "flowus_parent",
   "flowus_last_edited",
   "flowus_icon",
+  "flowus_attachments",
+  "flowus_managed",
   "flowus_synced_at",
   "flowus_body_hash",
 ] as const;
@@ -95,6 +97,10 @@ export interface InspectedNote {
   remoteLastEdited: string | null;
   body: string;
   fingerprint: string | null;
+  /** True after a sync that finished attachment handling without a failed download. */
+  attachmentsReady: boolean;
+  /** Vault paths of files this sync owns. User-added files are not listed. */
+  managedFiles: string[];
 }
 
 export function inspectNote(path: string, raw: string): InspectedNote {
@@ -107,6 +113,8 @@ export function inspectNote(path: string, raw: string): InspectedNote {
       remoteLastEdited: null,
       body: parsed?.body ?? raw,
       fingerprint: null,
+      attachmentsReady: false,
+      managedFiles: [],
     };
   }
   const current = fingerprint(parsed.data, parsed.body);
@@ -118,5 +126,15 @@ export function inspectNote(path: string, raw: string): InspectedNote {
     remoteLastEdited: parsed.data.flowus_last_edited ?? null,
     body: parsed.body,
     fingerprint: current,
+    attachmentsReady: parsed.data.flowus_attachments === "1",
+    managedFiles: splitManaged(parsed.data.flowus_managed),
   };
+}
+
+function splitManaged(value: string | undefined): string[] {
+  if (!value) return [];
+  return value
+    .split("\n")
+    .map((item) => item.trim())
+    .filter(Boolean);
 }
