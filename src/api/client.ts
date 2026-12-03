@@ -7,7 +7,7 @@ import {
   richTextToPlain,
   titleFromProperties,
 } from "../core/render";
-import { AttachmentDownloadError, MAX_ATTACHMENT_BYTES, filesFromProperties, mediaFromBlock } from "../core/attachments";
+import { AttachmentDownloadError, filesFromProperties, mediaFromBlock } from "../core/attachments";
 import { FlowUsApiError, explainFlowUsError, redactSecret, type ErrorContext } from "./errors";
 import { buildApiUrl, type HttpClient } from "./http";
 import { allowsWorkspaceDirectory, asResourceScope, readAccess } from "./scope";
@@ -184,10 +184,10 @@ export class FlowUsClient implements FlowUsSource {
    */
   async download(url: string, options?: { authenticatedRetry?: boolean }): Promise<Uint8Array> {
     const first = await this.fetchBytes(url, {});
-    if (isHttpOk(first.status)) return this.limitedBytes(first);
+    if (isHttpOk(first.status)) return first.bytes;
     if ((first.status === 401 || first.status === 403) && options?.authenticatedRetry && this.token) {
       const second = await this.fetchBytes(url, { Authorization: `Bearer ${this.token}` });
-      if (isHttpOk(second.status)) return this.limitedBytes(second);
+      if (isHttpOk(second.status)) return second.bytes;
       throw new AttachmentDownloadError(second.status, "附件下载失败");
     }
     throw new AttachmentDownloadError(first.status, "附件下载失败");
@@ -238,17 +238,6 @@ export class FlowUsClient implements FlowUsSource {
       headers: lowerCaseHeaders(response.headers),
       bytes: new TextEncoder().encode(response.body),
     };
-  }
-
-  private limitedBytes(response: { headers: Record<string, string>; bytes: Uint8Array }): Uint8Array {
-    const declared = Number(response.headers["content-length"] ?? "");
-    if (Number.isFinite(declared) && declared > MAX_ATTACHMENT_BYTES) {
-      throw new AttachmentDownloadError(413, "附件超过大小上限");
-    }
-    if (response.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
-      throw new AttachmentDownloadError(413, "附件超过大小上限");
-    }
-    return response.bytes;
   }
 
   private async listWorkspaceRoots(): Promise<FlowNode[]> {

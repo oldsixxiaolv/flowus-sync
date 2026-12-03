@@ -5,10 +5,6 @@ import type { DatabaseSnapshot, FlowNode, FlowUsSource, NoteStore, RemoteFile, R
 import { dirnamePosix, isInsideDest, joinPosix, stemOf } from "./paths";
 import { renderDatabase, richTextToPlain } from "./render";
 
-/** Below the FlowUs 100MB upload cap so one video cannot stall a sync. */
-export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-export const MAX_ATTACHMENT_LABEL = "20MB";
-
 const MEDIA_TYPES = new Set<RemoteFileKind>(["image", "file", "audio", "video"]);
 
 export class AttachmentDownloadError extends Error {
@@ -362,12 +358,10 @@ async function saveRemoteFile(
     ctx.cache.set(file.key, saved);
     return saved;
   }
-  if (file.size !== null && file.size > MAX_ATTACHMENT_BYTES) return fail(`超过 ${MAX_ATTACHMENT_LABEL} 上限`, already);
   if (!ctx.source.download) return fail("无法下载附件", already);
   try {
     ctx.onProgress?.(`正在下载附件：${file.caption || file.name}`);
     const bytes = await downloadWithRefresh(ctx, file);
-    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) return fail(`超过 ${MAX_ATTACHMENT_LABEL} 上限`, already);
     await ctx.store.writeBinary(vaultPath, bytes);
     ctx.downloaded.count += 1;
     const saved = { file, vaultPath, ok: true, reason: "", keptPrevious: false, downloaded: true };
@@ -386,7 +380,6 @@ async function downloadWithRefresh(ctx: AttachmentContext, file: RemoteFile): Pr
   try {
     return await pull(file.url, file.internal);
   } catch (error) {
-    if (error instanceof AttachmentDownloadError && error.status === 413) throw error;
     if (!file.blockId || !ctx.source.refreshMedia) throw error;
     let fresh: RemoteFile | null;
     try {
@@ -396,9 +389,6 @@ async function downloadWithRefresh(ctx: AttachmentContext, file: RemoteFile): Pr
       throw error;
     }
     if (!fresh || fresh.url === file.url) throw error;
-    if (fresh.size !== null && fresh.size > MAX_ATTACHMENT_BYTES) {
-      throw new AttachmentDownloadError(413, "附件超过大小上限");
-    }
     file.url = fresh.url;
     file.internal = fresh.internal;
     file.size = fresh.size;
@@ -717,7 +707,6 @@ function shortId(key: string): string {
 
 function reasonOf(error: unknown): string {
   if (error instanceof AttachmentDownloadError) {
-    if (error.status === 413) return `超过 ${MAX_ATTACHMENT_LABEL} 上限`;
     if (error.status === 401 || error.status === 403) return "链接无效或已过期";
     if (error.status === 404) return "文件不存在";
     if (error.status === 0) return "网络失败或超时";

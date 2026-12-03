@@ -8,7 +8,7 @@ import { FLOWUS_RATE, RequestBudget, retryDelayMs, type Clock } from "../src/cor
 import { runSync } from "../src/core/engine";
 import { buildNote, inspectNote, parseFrontmatter } from "../src/core/frontmatter";
 import type { DatabaseSnapshot, FlowNode, FlowUsSource, Identity, NoteStore, RemoteFile, StoredFile } from "../src/core/model";
-import { MAX_ATTACHMENT_BYTES, attachmentDir, buildAttachmentName, mediaFromBlock, placeFilesInMarkdown } from "../src/core/attachments";
+import { attachmentDir, buildAttachmentName, mediaFromBlock, placeFilesInMarkdown } from "../src/core/attachments";
 import { isInsideDest, joinPosix, sanitizeDest, splitRootIds } from "../src/core/paths";
 import { mindMapToMarkdown, propertyToText } from "../src/core/render";
 
@@ -836,13 +836,16 @@ test("external file 403 does not send the bearer token", async () => {
   assertNoMutations(calls);
 });
 
-test("oversized attachments are skipped without failing the page", async () => {
+test("large files are downloaded even when size and content-length are huge", async () => {
   const calls: string[] = [];
   const huge = imageBlock("https://cdn.flowus.cn/bucket/huge.mp4?sig=1");
-  huge.image.file.size = MAX_ATTACHMENT_BYTES + 1;
+  huge.image.file.size = 200 * 1024 * 1024;
   huge.image.file.content_type = "video/mp4";
+  huge.image.caption = [{ plain_text: "大视频.mp4" }];
   const { client } = attachmentClient("test-token-0123456789", calls, (input) => {
-    if (input.method === "BIN") throw new Error("不应下载超限文件");
+    if (input.method === "BIN") {
+      return { status: 200, headers: { "content-length": String(200 * 1024 * 1024) }, bytes: new Uint8Array([9, 9, 9, 9]) };
+    }
     return pageRoutes(input.url, { markdown: "正文", blocks: [huge] });
   });
   const store = new MemoryStore();
@@ -855,9 +858,11 @@ test("oversized attachments are skipped without failing the page", async () => {
     mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
   });
   assert.equal(result.failed, 0);
-  assert.equal(result.attachments, 0);
+  assert.equal(result.attachments, 1);
+  assert.equal(store.binaries.has("FlowUs/需求 attachments/11111111-大视频.mp4"), true);
+  assert.deepEqual(store.binaries.get("FlowUs/需求 attachments/11111111-大视频.mp4"), new Uint8Array([9, 9, 9, 9]));
   assert.match(store.files.get("FlowUs/需求.md") ?? "", /正文/);
-  assert.match(result.summary, /20MB/);
+  assert.doesNotMatch(result.summary, /20MB|100MB|上限/);
   assertNoMutations(calls);
 });
 
