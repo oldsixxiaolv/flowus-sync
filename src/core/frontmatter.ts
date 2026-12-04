@@ -1,5 +1,8 @@
 import { hashText } from "./hash";
 
+/** Written when every attachment on the page was listed. Older notes used "1" and are retried. */
+export const ATTACHMENTS_READY = "2";
+
 const KEY_ORDER = [
   "flowus_id",
   "flowus_type",
@@ -97,7 +100,10 @@ export interface InspectedNote {
   remoteLastEdited: string | null;
   body: string;
   fingerprint: string | null;
-  /** True after a sync that finished attachment handling without a failed download. */
+  /**
+   * True only when attachment listing finished (`flowus_attachments` is "2").
+   * "1" is an older sync that could stop after a partial attachment pass.
+   */
   attachmentsReady: boolean;
   /** Vault paths of files this sync owns. User-added files are not listed. */
   managedFiles: string[];
@@ -126,7 +132,7 @@ export function inspectNote(path: string, raw: string): InspectedNote {
     remoteLastEdited: parsed.data.flowus_last_edited ?? null,
     body: parsed.body,
     fingerprint: current,
-    attachmentsReady: parsed.data.flowus_attachments === "1",
+    attachmentsReady: parsed.data.flowus_attachments === ATTACHMENTS_READY,
     managedFiles: splitManaged(parsed.data.flowus_managed),
   };
 }

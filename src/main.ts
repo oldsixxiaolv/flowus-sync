@@ -127,6 +127,7 @@ export default class FlowUsSyncPlugin extends Plugin {
         store: new ObsidianNoteStore(this.app.vault),
         destFolder: sanitizeDest(this.settings.destFolder),
         perRecordNotes: this.settings.perRecordNotes,
+        downloadAttachments: this.settings.downloadAttachments,
         extraRootIds: this.settings.extraRootIds,
         mode,
         onProgress: (message) => this.setStatus(message),

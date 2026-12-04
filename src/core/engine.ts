@@ -8,19 +8,24 @@ import {
   cellsWithFiles,
   type AttachmentContext,
 } from "./attachments";
-import { buildNote, inspectNote, type InspectedNote } from "./frontmatter";
+import { ATTACHMENTS_READY, buildNote, inspectNote, type InspectedNote } from "./frontmatter";
 import type { DatabaseSnapshot, FlowNode, FlowUsSource, NoteStore, SyncResult } from "./model";
 import { dirnamePosix, isInsideDest, joinPosix, sanitizeDest, sanitizeSegment, splitRootIds, stemOf } from "./paths";
-import { renderRecord, wikiLink } from "./render";
+import { renderDatabase, renderRecord, wikiLink } from "./render";
 
-const MAX_NODES = 20_000;
+/** Safety valve for memory. A file-heavy workspace is large in bytes, not in page count. */
+export const MAX_NODES = 200_000;
 
 export async function runSync(input: {
   source: FlowUsSource;
   store: NoteStore;
   destFolder: string;
   perRecordNotes: boolean;
+  /** Default true. False writes Markdown only and does not download or delete attachments. */
+  downloadAttachments?: boolean;
   extraRootIds?: string;
+  /** Test hook. Production uses MAX_NODES. */
+  maxNodes?: number;
   mode: { type: "all" } | { type: "page"; pageId: string; anchorPath: string };
   now?: () => string;
   onProgress?: (message: string) => void;
@@ -28,6 +33,9 @@ export async function runSync(input: {
   const dest = sanitizeDest(input.destFolder);
   const now = input.now ?? (() => new Date().toISOString());
   const progress = input.onProgress ?? (() => undefined);
+  const downloadAttachments = input.downloadAttachments !== false;
+  const maxNodes = input.maxNodes ?? MAX_NODES;
+  let nodeLimitHit = false;
   if (input.mode.type === "page") {
     const anchor = input.mode.anchorPath.replace(/\\/g, "/");
     if (!isInsideDest(anchor, dest)) {
@@ -70,12 +78,13 @@ export async function runSync(input: {
       }
       return;
     }
+    if (nodes.size >= maxNodes) {
+      nodeLimitHit = true;
+      return;
+    }
     const copy: FlowNode = { ...node, parentId: parentId ?? node.parentId };
     nodes.set(copy.id, copy);
     queue.push(copy);
-    if (nodes.size > MAX_NODES) {
-      throw new Error("可同步的页面过多（超过 20000），同步已停止。");
-    }
   };
 
   if (input.mode.type === "page") {
@@ -148,6 +157,10 @@ export async function runSync(input: {
     }
   }
 
+  warnings.push(...(input.source.takeLimits?.() ?? []));
+  if (nodeLimitHit) {
+    warnings.push(`可同步的页面超过 ${maxNodes} 个，本次写入了已经读到的 ${nodes.size} 个。其余页面下次同步继续。`);
+  }
   if (nodes.size === 0) {
     warnings.push("没有发现可同步的页面。请确认已把页面授权给机器人；只把页面移入空间不会自动授权。");
   }
@@ -185,6 +198,7 @@ export async function runSync(input: {
   };
   let attachmentWarningCount = 0;
   let hiddenAttachmentWarnings = 0;
+  let truncatedPages = 0;
   const pushAttachmentWarnings = (incoming: string[]) => {
     for (const warning of incoming) {
       if (attachmentWarningCount < 3) warnings.push(warning);
@@ -205,7 +219,7 @@ export async function runSync(input: {
       continue;
     }
 
-    if (node.pageType !== "database" && noteIsCurrent(existing, node, path)) {
+    if (node.pageType !== "database" && noteIsCurrent(existing, node, path, { ignoreAttachments: !downloadAttachments })) {
       unchanged += 1;
       continue;
     }
@@ -220,6 +234,18 @@ export async function runSync(input: {
         const snapshot = databases.get(node.id);
         if (!snapshot) {
           body = `未能读取多维表「${node.title}」的记录。`;
+        } else if (!downloadAttachments) {
+          body = renderDatabase({
+            title: snapshot.title || node.title,
+            description: snapshot.description,
+            columns: snapshot.columns,
+            rows: snapshot.rows.map((row) => ({ id: row.id, title: row.title, cells: row.cells })),
+            linkFor: (rowId, title) => {
+              const rowPath = paths.get(rowId);
+              return rowPath ? wikiLink(rowPath, title) : null;
+            },
+          });
+          managed = existing?.managedFiles ?? [];
         } else {
           const linked = await renderLinkedDatabase({
             ctx: attachmentCtx,
@@ -260,7 +286,7 @@ export async function runSync(input: {
       }
     }
 
-    if (freshRemote && node.pageType !== "mind_map") {
+    if (freshRemote && node.pageType !== "mind_map" && downloadAttachments) {
       const attached = await materializePage({
         ctx: attachmentCtx,
         node,
@@ -273,10 +299,13 @@ export async function runSync(input: {
       body = attached.body;
       managed = attached.managed;
       incomplete = attached.incomplete;
+      if (attached.truncated) truncatedPages += 1;
       pushAttachmentWarnings(attached.warnings);
       if (node.isRecord && node.cells) {
         body = renderRecord(cellsWithFiles(node.cells, attached.entries, path), body);
       }
+    } else if (!downloadAttachments && freshRemote) {
+      managed = existing?.managedFiles ?? [];
     }
 
     await removeStaleAttachments(input.store, existing?.managedFiles ?? [], managed, [path, existing?.path ?? ""], dest);
@@ -290,7 +319,7 @@ export async function runSync(input: {
         flowus_parent: node.parentId ?? "workspace",
         flowus_last_edited: node.lastEditedTime,
         ...(node.icon ? { flowus_icon: node.icon } : {}),
-        ...(incomplete ? {} : { flowus_attachments: "1" }),
+        ...(downloadAttachments && !incomplete ? { flowus_attachments: ATTACHMENTS_READY } : {}),
         ...(managed.length ? { flowus_managed: [...managed].sort().join("\n") } : {}),
       },
       body,
@@ -307,7 +336,8 @@ export async function runSync(input: {
     else created += 1;
   }
 
-  if (hiddenAttachmentWarnings) warnings.push(`另有 ${hiddenAttachmentWarnings} 个附件未下载。`);
+  if (truncatedPages) warnings.push(`${truncatedPages} 页的附件没有列全，下次同步会继续。`);
+  if (hiddenAttachmentWarnings) warnings.push(`另有 ${hiddenAttachmentWarnings} 条附件提示。`);
 
   await input.store.cleanupEmptyDirs(dest);
   const failed = errors.length;

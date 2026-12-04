@@ -86,6 +86,16 @@ export class FlowUsSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName("下载图片和附件")
+      .setDesc("默认开启，同步页面、多维表和文件夹里的文件。关闭后只写 Markdown；有变化的笔记不再嵌入本地附件，已经下载的文件仍留在库里。")
+      .addToggle((toggle) => {
+        toggle.setValue(this.host.settings.downloadAttachments).onChange(async (value) => {
+          this.host.settings.downloadAttachments = value;
+          await this.host.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
       .setName("多维表记录写成独立笔记")
       .setDesc("打开后，每条记录是同步目录里的一篇笔记；多维表页面保留一张汇总表。关闭后只写汇总表。")
       .addToggle((toggle) => {

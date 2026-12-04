@@ -14,6 +14,15 @@ import { allowsWorkspaceDirectory, asResourceScope, readAccess } from "./scope";
 
 const PAGE_SIZE = 100;
 const SECTIONS = ["team", "shared", "private", "favorites"] as const;
+/**
+ * Safety stop for a cursor that never repeats. The API does not document a page-count cap;
+ * clients follow `has_more` / `next_cursor`. 10_000 pages is 1,000,000 records at page_size 100.
+ */
+const MAX_LIST_PAGES = 10_000;
+/** Nested toggles and columns. Write APIs document trees up to depth 32; reading allows more and then reports truncation. */
+const MAX_BLOCK_DEPTH = 64;
+/** Block-list calls for one page tree. The rate limiter paces these; this only stops a runaway walk. */
+const MAX_BLOCK_LIST_CALLS = 5_000;
 
 /**
  * Read-only FlowUs V2 client.
@@ -27,6 +36,7 @@ export class FlowUsClient implements FlowUsSource {
   private readonly budget: RequestBudget;
   private readonly clock: Clock;
   private identity: Identity | null = null;
+  private limits: string[] = [];
 
   constructor(options: { http: HttpClient; token: string; budget?: RequestBudget; clock?: Clock }) {
     this.http = options.http;
@@ -121,7 +131,10 @@ export class FlowUsClient implements FlowUsSource {
     const title = richTextToPlain(database.title).trim() || "未命名多维表";
     const rows: DatabaseSnapshot["rows"] = [];
     const records = await this.paginatePost(`/v2/databases/${encodeURIComponent(databaseId)}/query`);
-    for (const record of records) {
+    if (records.truncated) {
+      this.noteLimit(`多维表「${title}」的记录没有列全。已经取到的记录会写入，其余的下次同步继续。`);
+    }
+    for (const record of records.items) {
       if (record.in_trash === true) continue;
       const cells = cellsFromProperties(record.properties, columns);
       const rowTitle = titleFromProperties(record.properties, "未命名");
@@ -150,15 +163,16 @@ export class FlowUsClient implements FlowUsSource {
     const budget = { calls: 0 };
     let truncated = false;
     const walk = async (id: string, depth: number): Promise<void> => {
-      if (truncated || depth > 8 || seen.has(id)) return;
+      if (truncated || seen.has(id)) return;
+      if (depth > MAX_BLOCK_DEPTH) {
+        truncated = true;
+        return;
+      }
       seen.add(id);
       const page = await this.listChildBlocks(id, budget);
       if (page.truncated) truncated = true;
       for (const block of page.blocks) {
-        if (files.length >= 80) {
-          truncated = true;
-          return;
-        }
+        if (truncated) return;
         if (!block || block.in_trash === true) continue;
         const media = mediaFromBlock(block);
         if (media) files.push(media);
@@ -172,6 +186,12 @@ export class FlowUsClient implements FlowUsSource {
     return { files, truncated };
   }
 
+  takeLimits(): string[] {
+    const pending = this.limits;
+    this.limits = [];
+    return pending;
+  }
+
   async refreshMedia(blockId: string): Promise<RemoteFile | null> {
     const block = await this.send("GET", `/v2/blocks/${encodeURIComponent(blockId)}`, { context: "page" });
     return mediaFromBlock(block);
@@ -182,11 +202,12 @@ export class FlowUsClient implements FlowUsSource {
    * and only when the caller marks the URL as an internal FlowUs file.
    * CDN bytes do not consume the JSON API budget.
    */
-  async download(url: string, options?: { authenticatedRetry?: boolean }): Promise<Uint8Array> {
-    const first = await this.fetchBytes(url, {});
+  async download(url: string, options?: { authenticatedRetry?: boolean; size?: number | null }): Promise<Uint8Array> {
+    const timeout = downloadTimeoutMs(options?.size);
+    const first = await this.fetchBytes(url, {}, timeout);
     if (isHttpOk(first.status)) return first.bytes;
     if ((first.status === 401 || first.status === 403) && options?.authenticatedRetry && this.token) {
-      const second = await this.fetchBytes(url, { Authorization: `Bearer ${this.token}` });
+      const second = await this.fetchBytes(url, { Authorization: `Bearer ${this.token}` }, timeout);
       if (isHttpOk(second.status)) return second.bytes;
       throw new AttachmentDownloadError(second.status, "附件下载失败");
     }
@@ -197,27 +218,33 @@ export class FlowUsClient implements FlowUsSource {
     const items: any[] = [];
     let cursor: string | undefined;
     const seen = new Set<string>();
-    for (let page = 0; page < 5; page += 1) {
-      if (budget.calls >= 30) return { blocks: items, truncated: true };
+    let truncated = false;
+    for (;;) {
+      if (budget.calls >= MAX_BLOCK_LIST_CALLS) {
+        truncated = true;
+        break;
+      }
       budget.calls += 1;
       const payload = (await this.send("GET", `/v2/blocks/${encodeURIComponent(id)}/children`, {
         context: "page",
         query: { page_size: PAGE_SIZE, start_cursor: cursor },
       })) as ListPayload;
       items.push(...(payload.results ?? []));
-      if (!payload.has_more || !payload.next_cursor || seen.has(payload.next_cursor)) return { blocks: items, truncated: false };
-      seen.add(payload.next_cursor);
-      cursor = payload.next_cursor;
+      const next = typeof payload.next_cursor === "string" ? payload.next_cursor : "";
+      if (!payload.has_more || !next || seen.has(next)) break;
+      seen.add(next);
+      cursor = next;
     }
-    return { blocks: items, truncated: true };
+    return { blocks: items, truncated };
   }
 
   private async fetchBytes(
     url: string,
     headers: Record<string, string>,
+    timeoutMs: number,
   ): Promise<{ status: number; headers: Record<string, string>; bytes: Uint8Array }> {
     try {
-      return await withTimeout(this.readBytes(url, headers), DOWNLOAD_TIMEOUT_MS);
+      return await withTimeout(this.readBytes(url, headers), timeoutMs);
     } catch (error) {
       if (error instanceof AttachmentDownloadError) throw error;
       throw new AttachmentDownloadError(0, "附件下载失败");
@@ -247,59 +274,53 @@ export class FlowUsClient implements FlowUsSource {
     });
     const collected: FlowNode[] = [];
     for (const section of SECTIONS) {
-      let page = directory[section] as ListPayload | undefined;
-      const seen = new Set<string>();
-      while (page && Array.isArray(page.results)) {
-        collected.push(...nodesFromList(page));
-        if (!page.has_more || !page.next_cursor || seen.has(page.next_cursor)) break;
-        if (seen.size >= 200) throw tooManyPages();
-        seen.add(page.next_cursor);
-        page = (await this.send("GET", `/v2/workspace/pages/${section}`, {
+      const first = directory[section] as ListPayload | undefined;
+      if (!first || !Array.isArray(first.results)) continue;
+      const batch = await appendPages(first, (cursor) => {
+        return this.send("GET", `/v2/workspace/pages/${section}`, {
           context: "page",
-          query: { page_size: PAGE_SIZE, start_cursor: page.next_cursor },
-        })) as ListPayload;
+          query: { page_size: PAGE_SIZE, start_cursor: cursor },
+        }) as Promise<ListPayload>;
+      }, MAX_LIST_PAGES);
+      collected.push(...nodesFromList({ results: batch.items }));
+      if (batch.truncated) {
+        this.noteLimit(`侧边栏分区「${section}」的页面没有列全。已经取到的页面会同步，其余的下次继续。`);
       }
     }
     return dedupe(collected);
   }
 
   private async listPages(parentId: string | undefined): Promise<FlowNode[]> {
-    const results = await this.paginateGet("/v2/pages", parentId ? { parent_id: parentId } : {});
-    return dedupe(results.map(listNodeToFlow).filter((node): node is FlowNode => node !== null));
+    const batch = await this.paginateGet("/v2/pages", parentId ? { parent_id: parentId } : {});
+    if (batch.truncated) {
+      this.noteLimit("有一层子页面没有列全。已经取到的页面会同步，其余的下次继续。");
+    }
+    return dedupe(batch.items.map(listNodeToFlow).filter((node): node is FlowNode => node !== null));
   }
 
-  private async paginateGet(path: string, query: Record<string, string | number | undefined>): Promise<any[]> {
-    const items: any[] = [];
-    let cursor: string | undefined;
-    const seen = new Set<string>();
-    for (;;) {
-      const payload = (await this.send("GET", path, {
+  private async paginateGet(
+    path: string,
+    query: Record<string, string | number | undefined>,
+  ): Promise<{ items: any[]; truncated: boolean }> {
+    return collectPaged(async (cursor) => {
+      return (await this.send("GET", path, {
         context: "page",
         query: { ...query, page_size: PAGE_SIZE, start_cursor: cursor },
       })) as ListPayload;
-      items.push(...(payload.results ?? []));
-      if (!payload.has_more || !payload.next_cursor || seen.has(payload.next_cursor)) return items;
-      if (seen.size >= 200) throw tooManyPages();
-      seen.add(payload.next_cursor);
-      cursor = payload.next_cursor;
-    }
+    }, MAX_LIST_PAGES);
   }
 
-  private async paginatePost(path: string): Promise<any[]> {
-    const items: any[] = [];
-    let cursor: string | undefined;
-    const seen = new Set<string>();
-    for (;;) {
-      const payload = (await this.send("POST", path, {
+  private async paginatePost(path: string): Promise<{ items: any[]; truncated: boolean }> {
+    return collectPaged(async (cursor) => {
+      return (await this.send("POST", path, {
         context: "page",
         body: { page_size: PAGE_SIZE, ...(cursor ? { start_cursor: cursor } : {}) },
       })) as ListPayload;
-      items.push(...(payload.results ?? []));
-      if (!payload.has_more || !payload.next_cursor || seen.has(payload.next_cursor)) return items;
-      if (seen.size >= 200) throw tooManyPages();
-      seen.add(payload.next_cursor);
-      cursor = payload.next_cursor;
-    }
+    }, MAX_LIST_PAGES);
+  }
+
+  private noteLimit(message: string): void {
+    if (!this.limits.includes(message)) this.limits.push(message);
   }
 
   private async ensureIdentity(): Promise<Identity> {
@@ -385,16 +406,6 @@ export class FlowUsClient implements FlowUsSource {
     if (requestId && status !== 401) userMessage += `（请求 ${requestId}）`;
     return new FlowUsApiError(status, code, userMessage, requestId || undefined);
   }
-}
-
-interface ListPayload {
-  results?: any[];
-  has_more?: boolean;
-  next_cursor?: string | null;
-}
-
-function tooManyPages(): FlowUsApiError {
-  return new FlowUsApiError(400, "validation_error", "这一层的分页超过 200 页，已停止这一支，以免漏掉后面的页面。");
 }
 
 function normalizeToken(token: string): string {
@@ -484,7 +495,6 @@ function pageObjectToNode(raw: any): FlowNode {
   return node;
 }
 
-const DOWNLOAD_TIMEOUT_MS = 60_000;
 const MEDIA_BLOCK_TYPES = new Set(["image", "file", "audio", "video"]);
 const SKIP_BLOCK_WALK = new Set(["child_page", "child_database", "child_mind_map", "link_to_page", "link_page", "folder"]);
 
@@ -492,9 +502,62 @@ function isHttpOk(status: number): boolean {
   return status >= 200 && status < 300;
 }
 
+/**
+ * How long one file download may run.
+ * A fixed 60s cap fails once the transfer exceeds about one minute of bandwidth
+ * (on a typical link, a few hundred megabytes, around 600 MB). Paid FlowUs plans
+ * allow single files up to 5 GB; the file object schema has no maximum size.
+ * Unknown sizes get 30 minutes. Known sizes are paced at 512 KiB/s, with a 3 hour ceiling.
+ */
+export function downloadTimeoutMs(size: number | null | undefined): number {
+  const cap = 3 * 60 * 60_000;
+  if (size == null || !Number.isFinite(size) || size <= 0) return 30 * 60_000;
+  const estimate = Math.ceil(size / (512 * 1024)) * 1000 + 60_000;
+  return Math.min(cap, Math.max(60_000, estimate));
+}
+
+export interface ListPayload {
+  results?: any[];
+  has_more?: boolean;
+  next_cursor?: string | null;
+}
+
+/** Follow `has_more` / `next_cursor`. `maxPages` is how many pages to keep before reporting truncation. */
+export async function collectPaged(
+  load: (cursor: string | undefined) => Promise<ListPayload>,
+  maxPages: number,
+): Promise<{ items: any[]; truncated: boolean }> {
+  const first = await load(undefined);
+  return appendPages(first, (cursor) => load(cursor), maxPages);
+}
+
+export async function appendPages(
+  first: ListPayload,
+  fetchNext: (cursor: string) => Promise<ListPayload>,
+  maxPages: number,
+): Promise<{ items: any[]; truncated: boolean }> {
+  const items: any[] = [];
+  let page = first;
+  const seen = new Set<string>();
+  let fetched = 0;
+  for (;;) {
+    items.push(...(page.results ?? []));
+    fetched += 1;
+    const cursor = typeof page.next_cursor === "string" ? page.next_cursor : "";
+    const more = Boolean(page.has_more && cursor && !seen.has(cursor));
+    if (!more) return { items, truncated: false };
+    if (fetched >= maxPages) return { items, truncated: true };
+    seen.add(cursor);
+    page = await fetchNext(cursor);
+  }
+}
+
 function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new AttachmentDownloadError(0, "附件下载超时")), ms);
+    const timer = setTimeout(() => {
+      const minutes = Math.max(1, Math.round(ms / 60_000));
+      reject(new AttachmentDownloadError(0, `下载超时（已等待约 ${minutes} 分钟）`));
+    }, ms);
     work.then(
       (value) => {
         clearTimeout(timer);

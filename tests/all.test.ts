@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FlowUsClient } from "../src/api/client";
+import { FlowUsClient, appendPages, collectPaged, downloadTimeoutMs } from "../src/api/client";
 import { FlowUsApiError, explainFlowUsError } from "../src/api/errors";
 import type { HttpClient } from "../src/api/http";
 import { allowsWorkspaceDirectory } from "../src/api/scope";
 import { FLOWUS_RATE, RequestBudget, retryDelayMs, type Clock } from "../src/core/budget";
 import { runSync } from "../src/core/engine";
-import { buildNote, inspectNote, parseFrontmatter } from "../src/core/frontmatter";
+import { ATTACHMENTS_READY, buildNote, inspectNote, parseFrontmatter } from "../src/core/frontmatter";
 import type { DatabaseSnapshot, FlowNode, FlowUsSource, Identity, NoteStore, RemoteFile, StoredFile } from "../src/core/model";
 import { attachmentDir, buildAttachmentName, mediaFromBlock, placeFilesInMarkdown } from "../src/core/attachments";
 import { isInsideDest, joinPosix, sanitizeDest, splitRootIds } from "../src/core/paths";
@@ -48,6 +48,10 @@ class MemoryStore implements NoteStore {
   }
   async exists(path: string): Promise<boolean> {
     return this.files.has(path) || this.binaries.has(path);
+  }
+  async byteSize(path: string): Promise<number | null> {
+    const found = this.binaries.get(path);
+    return found ? found.byteLength : null;
   }
 }
 
@@ -93,6 +97,7 @@ class TreeSource implements FlowUsSource {
   childError: { id: string; error: Error } | null = null;
   info = identity();
   media: RemoteFile[] = [];
+  mediaTruncated = false;
   binaryDownloads: string[] = [];
 
   async identify(): Promise<Identity> {
@@ -125,7 +130,7 @@ class TreeSource implements FlowUsSource {
     return found;
   }
   async listMedia(): Promise<{ files: RemoteFile[]; truncated: boolean }> {
-    return { files: this.media, truncated: false };
+    return { files: this.media, truncated: this.mediaTruncated };
   }
   async refreshMedia(blockId: string): Promise<RemoteFile | null> {
     return this.media.find((file) => file.blockId === blockId) ?? null;
@@ -836,6 +841,320 @@ test("external file 403 does not send the bearer token", async () => {
   assertNoMutations(calls);
 });
 
+test("download timeout grows with file size instead of stopping near one minute", () => {
+  const small = downloadTimeoutMs(100);
+  assert.ok(small >= 60_000 && small < 120_000);
+  assert.equal(downloadTimeoutMs(null), 30 * 60_000);
+  assert.ok(downloadTimeoutMs(600 * 1024 * 1024) > 10 * 60_000);
+  const fiveGigabytes = 5 * 1024 * 1024 * 1024;
+  const large = downloadTimeoutMs(fiveGigabytes);
+  assert.ok(large > 2 * 60 * 60_000);
+  assert.ok(large <= 3 * 60 * 60_000);
+});
+
+test("paged lists keep the pages already read when a safety cap is hit", async () => {
+  const pages = [
+    { results: ["one"], has_more: true, next_cursor: "a" },
+    { results: ["two"], has_more: true, next_cursor: "b" },
+    { results: ["three"], has_more: false, next_cursor: null },
+  ];
+  let index = 0;
+  const all = await collectPaged(async () => pages[index++], 10);
+  assert.deepEqual(all, { items: ["one", "two", "three"], truncated: false });
+  const kept = await appendPages(pages[0], async () => pages[1], 1);
+  assert.deepEqual(kept, { items: ["one"], truncated: true });
+});
+
+test("page listing follows more than 200 cursors", async () => {
+  const calls: string[] = [];
+  const total = 202;
+  const http = scriptedHttp(calls, (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/v2/users/me") return { status: 200, headers: { "x-resource-scope": "pages" }, json: bot() };
+    if (parsed.pathname === "/v2/workspace") return { status: 200, json: workspace("pages") };
+    if (parsed.pathname === "/v2/pages") {
+      const cursor = Number(parsed.searchParams.get("start_cursor") ?? "0");
+      const last = cursor >= total - 1;
+      return {
+        status: 200,
+        json: {
+          object: "list",
+          results: [listNode(`page-${cursor}`, `页面${cursor}`)],
+          next_cursor: last ? null : String(cursor + 1),
+          has_more: !last,
+        },
+      };
+    }
+    throw new Error(parsed.pathname);
+  });
+  const client = quietClient(http);
+  await client.identify();
+  const roots = await client.listRoots();
+  assert.equal(roots.length, total);
+  assert.equal(roots[0]?.title, "页面0");
+  assert.equal(roots[total - 1]?.title, `页面${total - 1}`);
+  assert.equal(client.takeLimits().length, 0);
+});
+
+test("database query follows more than 200 cursors and keeps earlier rows", async () => {
+  const total = 202;
+  const http: HttpClient = {
+    async request(input) {
+      const path = new URL(input.url).pathname;
+      if (path.endsWith("/query")) {
+        const payload = JSON.parse(input.body ?? "{}") as { start_cursor?: string };
+        const cursor = Number(payload.start_cursor ?? "0");
+        const last = cursor >= total - 1;
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            object: "list",
+            results: [record(`row-${cursor}`, `记录${cursor}`)],
+            next_cursor: last ? null : String(cursor + 1),
+            has_more: !last,
+          }),
+        };
+      }
+      if (path === "/v2/databases/dddddddd-dddd-4ddd-8ddd-dddddddddddd") {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            object: "database",
+            id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            title: [{ plain_text: "任务" }],
+            description: [],
+            properties: { 名称: { id: "title", type: "title", name: "名称" } },
+          }),
+        };
+      }
+      throw new Error(path);
+    },
+  };
+  const snapshot = await quietClient(http).readDatabase("dddddddd-dddd-4ddd-8ddd-dddddddddddd");
+  assert.equal(snapshot.rows.length, total);
+  assert.equal(snapshot.rows[total - 1]?.title, `记录${total - 1}`);
+});
+
+test("listMedia reads every file block, later block pages, and deep containers", async () => {
+  const many = Array.from({ length: 81 }, (_, index) => imageAt(blockId(index + 1), `图${index}.png`));
+  const wide = await listMediaOf(PAGE, (pathname, cursor) => {
+    if (pathname === `/v2/blocks/${PAGE}/children`) return { results: many, has_more: false, next_cursor: null };
+    throw new Error(`${pathname} ${cursor ?? ""}`);
+  });
+  assert.equal(wide.files.length, 81);
+  assert.equal(wide.truncated, false);
+
+  const deepFile = imageAt(blockId(99), "深处.png");
+  const nested = await listMediaOf(PAGE, (pathname) => {
+    const id = pathname.split("/")[3] ?? "";
+    if (id === PAGE) return { results: [toggle("nest-1")], has_more: false, next_cursor: null };
+    const level = Number(id.replace("nest-", ""));
+    if (level > 0 && level < 30) return { results: [toggle(`nest-${level + 1}`)], has_more: false, next_cursor: null };
+    if (level === 30) return { results: [deepFile], has_more: false, next_cursor: null };
+    throw new Error(pathname);
+  });
+  assert.equal(nested.files.length, 1);
+  assert.equal(nested.files[0]?.name, "深处.png");
+
+  const late = imageAt(blockId(7), "第六页.png");
+  const paged = await listMediaOf(PAGE, (pathname, cursor) => {
+    if (pathname !== `/v2/blocks/${PAGE}/children`) throw new Error(pathname);
+    const page = Number(cursor ?? "1");
+    if (page < 6) {
+      return {
+        results: [paragraph(`段落-${page}`)],
+        has_more: true,
+        next_cursor: String(page + 1),
+      };
+    }
+    return { results: [late], has_more: false, next_cursor: null };
+  });
+  assert.equal(paged.files.length, 1);
+  assert.equal(paged.truncated, false);
+  assert.equal(paged.files[0]?.caption, "第六页.png");
+});
+
+test("markdown file links are not capped at 50 and FlowUs CDN links need no extension", async () => {
+  const source = new TreeSource();
+  const page = node({ id: PAGE, title: "需求", pageType: "page", lastEditedTime: "2026-04-02T00:00:00.000Z" });
+  source.roots = [page];
+  const links = Array.from({ length: 60 }, (_, index) => `![图${index}](https://cdn.flowus.cn/bucket/p${index}.png)`);
+  links.push("[安装包](https://cdn.flowus.cn/bucket/app-build)");
+  source.markdown.set(PAGE, links.join("\n"));
+  const store = new MemoryStore();
+  const result = await syncTree(source, store);
+  assert.equal(result.failed, 0);
+  assert.equal(result.attachments, 61);
+  assert.equal(store.binaries.size, 61);
+  assert.equal([...store.binaries.keys()].some((path) => path.includes("app-build")), true);
+  assert.match(store.files.get("FlowUs/需求.md") ?? "", new RegExp(`flowus_attachments: "${ATTACHMENTS_READY}"`));
+});
+
+test("an incomplete attachment list is retried and completed files are not downloaded again", async () => {
+  const source = new TreeSource();
+  const page = node({ id: PAGE, title: "需求", pageType: "page", lastEditedTime: "2026-04-02T00:00:00.000Z" });
+  source.roots = [page];
+  source.markdown.set(PAGE, "正文");
+  const firstFile = remoteFile({
+    key: "11111111-1111-4111-8111-111111111111",
+    blockId: "11111111-1111-4111-8111-111111111111",
+    url: "https://cdn.flowus.cn/bucket/photo.png",
+    kind: "image",
+    name: "photo.png",
+    caption: "图",
+    size: 4,
+    identities: ["https://cdn.flowus.cn/bucket/photo.png"],
+  });
+  source.media = [firstFile];
+  source.mediaTruncated = true;
+  const store = new MemoryStore();
+  const first = await syncTree(source, store);
+  assert.equal(first.attachments, 1);
+  const notePath = "FlowUs/需求.md";
+  const firstNote = store.files.get(notePath) ?? "";
+  assert.equal(firstNote.includes("flowus_attachments"), false);
+  assert.match(first.summary, /没有列全/);
+
+  source.mediaTruncated = false;
+  source.media = [
+    firstFile,
+    remoteFile({
+      key: "22222222-2222-4222-8222-222222222222",
+      blockId: "22222222-2222-4222-8222-222222222222",
+      url: "https://cdn.flowus.cn/bucket/second.png",
+      kind: "image",
+      name: "second.png",
+      caption: "第二张",
+      size: 4,
+      identities: ["https://cdn.flowus.cn/bucket/second.png"],
+    }),
+  ];
+  const downloadsBefore = source.binaryDownloads.length;
+  const second = await syncTree(source, store);
+  assert.equal(second.failed, 0);
+  assert.equal(source.binaryDownloads.length - downloadsBefore, 1);
+  assert.equal(source.binaryDownloads.at(-1), "https://cdn.flowus.cn/bucket/second.png");
+  assert.match(store.files.get(notePath) ?? "", new RegExp(`flowus_attachments: "${ATTACHMENTS_READY}"`));
+  assert.equal(store.binaries.size, 2);
+});
+
+test("older attachment marker 1 is not treated as a finished sync", async () => {
+  const source = new TreeSource();
+  const page = node({ id: PAGE, title: "需求", pageType: "page", lastEditedTime: "2026-04-02T00:00:00.000Z" });
+  source.roots = [page];
+  source.markdown.set(PAGE, "正文");
+  source.media = [
+    remoteFile({
+      key: "11111111-1111-4111-8111-111111111111",
+      url: "https://cdn.flowus.cn/bucket/photo.png",
+      kind: "image",
+      name: "photo.png",
+      caption: "图",
+      size: 4,
+      identities: ["https://cdn.flowus.cn/bucket/photo.png"],
+    }),
+  ];
+  const store = new MemoryStore();
+  await syncTree(source, store);
+  const notePath = "FlowUs/需求.md";
+  const parsed = parseFrontmatter(store.files.get(notePath) ?? "");
+  assert.ok(parsed);
+  parsed.data.flowus_attachments = "1";
+  delete parsed.data.flowus_body_hash;
+  const syncedAt = parsed.data.flowus_synced_at;
+  delete parsed.data.flowus_synced_at;
+  store.files.set(notePath, buildNote(parsed.data, parsed.body, syncedAt));
+  const inspected = inspectNote(notePath, store.files.get(notePath) ?? "");
+  assert.equal(inspected.locallyEdited, false);
+  assert.equal(inspected.attachmentsReady, false);
+  source.binaryDownloads.length = 0;
+  const again = await syncTree(source, store);
+  assert.equal(again.attachments, 0);
+  assert.equal(source.binaryDownloads.length, 0);
+  assert.match(store.files.get(notePath) ?? "", new RegExp(`flowus_attachments: "${ATTACHMENTS_READY}"`));
+  assert.equal(again.unchanged, 0);
+});
+
+test("a managed file is downloaded again when the remote size changed", async () => {
+  const source = new TreeSource();
+  const page = node({ id: PAGE, title: "需求", pageType: "page", lastEditedTime: "2026-04-02T00:00:00.000Z" });
+  source.roots = [page];
+  source.markdown.set(PAGE, "正文");
+  const file = remoteFile({
+    key: "11111111-1111-4111-8111-111111111111",
+    url: "https://cdn.flowus.cn/bucket/photo.png",
+    kind: "image",
+    name: "photo.png",
+    caption: "图",
+    size: 4,
+    identities: ["https://cdn.flowus.cn/bucket/photo.png"],
+  });
+  source.media = [file];
+  const store = new MemoryStore();
+  await syncTree(source, store);
+  file.size = 9;
+  page.lastEditedTime = "2026-04-03T00:00:00.000Z";
+  source.binaryDownloads.length = 0;
+  const again = await syncTree(source, store);
+  assert.equal(again.attachments, 1);
+  assert.deepEqual(source.binaryDownloads, ["https://cdn.flowus.cn/bucket/photo.png"]);
+});
+
+test("notes-only sync does not download files unless attachments are enabled", async () => {
+  const source = new TreeSource();
+  const page = node({ id: PAGE, title: "需求", pageType: "page", lastEditedTime: "2026-04-02T00:00:00.000Z" });
+  source.roots = [page];
+  source.markdown.set(PAGE, "只有正文");
+  source.media = [
+    remoteFile({
+      key: "11111111-1111-4111-8111-111111111111",
+      url: "https://cdn.flowus.cn/bucket/photo.png",
+      kind: "image",
+      name: "photo.png",
+      caption: "图",
+      identities: ["https://cdn.flowus.cn/bucket/photo.png"],
+    }),
+  ];
+  const store = new MemoryStore();
+  const notesOnly = await runSync({
+    source,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    downloadAttachments: false,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "all" },
+  });
+  assert.equal(notesOnly.failed, 0);
+  assert.equal(notesOnly.attachments, 0);
+  assert.equal(source.binaryDownloads.length, 0);
+  assert.match(store.files.get("FlowUs/需求.md") ?? "", /只有正文/);
+  assert.equal((store.files.get("FlowUs/需求.md") ?? "").includes("flowus_attachments"), false);
+  const withFiles = await syncTree(source, store);
+  assert.equal(withFiles.attachments, 1);
+  assert.equal(store.binaries.size, 1);
+});
+
+test("hitting the page safety limit still writes the pages already found", async () => {
+  const source = happySource();
+  const store = new MemoryStore();
+  const result = await runSync({
+    source,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    maxNodes: 1,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "all" },
+  });
+  assert.equal(result.failed, 0);
+  assert.equal(result.created, 1);
+  assert.match(result.summary, /超过 1 个/);
+  assert.equal(store.files.size, 1);
+});
+
 test("large files are downloaded even when size and content-length are huge", async () => {
   const calls: string[] = [];
   const huge = imageBlock("https://cdn.flowus.cn/bucket/huge.mp4?sig=1");
@@ -935,6 +1254,61 @@ test("re-sync drops unreferenced attachments and keeps user files", async () => 
   assert.equal(new TextDecoder().decode(store.binaries.get(userPath)), "mine");
   assert.match(store.files.get("FlowUs/需求.md") ?? "", /正文更新/);
 });
+
+function blockId(index: number): string {
+  return `11111111-1111-4111-8111-${String(index).padStart(12, "0")}`;
+}
+
+function imageAt(id: string, name: string) {
+  return {
+    object: "block",
+    id,
+    type: "image",
+    has_children: false,
+    in_trash: false,
+    image: {
+      type: "file",
+      file: { url: `https://cdn.flowus.cn/bucket/${encodeURIComponent(name)}?sig=1`, content_type: "image/png", size: 4 },
+      caption: [{ plain_text: name }],
+    },
+  };
+}
+
+function toggle(id: string) {
+  return {
+    object: "block",
+    id,
+    type: "toggle",
+    has_children: true,
+    in_trash: false,
+    toggle: { rich_text: [] },
+  };
+}
+
+function paragraph(id: string) {
+  return {
+    object: "block",
+    id,
+    type: "paragraph",
+    has_children: false,
+    in_trash: false,
+    paragraph: { rich_text: [{ plain_text: id }] },
+  };
+}
+
+async function listMediaOf(
+  pageId: string,
+  blocks: (pathname: string, cursor: string | null) => { results: unknown[]; has_more: boolean; next_cursor: string | null },
+) {
+  const http: HttpClient = {
+    async request(input) {
+      const parsed = new URL(input.url);
+      const payload = blocks(parsed.pathname, parsed.searchParams.get("start_cursor"));
+      return { status: 200, headers: {}, body: JSON.stringify({ object: "list", ...payload }) };
+    },
+  };
+  return quietClient(http).listMedia(pageId);
+}
 
 function remoteFile(partial: Partial<RemoteFile> & Pick<RemoteFile, "key" | "url" | "kind">): RemoteFile {
   return {

@@ -63,6 +63,13 @@ export class ObsidianNoteStore implements NoteStore {
     return this.vault.getAbstractFileByPath(normalizePath(path)) instanceof TFile;
   }
 
+  async byteSize(path: string): Promise<number | null> {
+    const existing = this.vault.getAbstractFileByPath(normalizePath(path));
+    if (!(existing instanceof TFile)) return null;
+    const size = existing.stat?.size;
+    return typeof size === "number" && Number.isFinite(size) ? size : null;
+  }
+
   async ensureFolder(path: string): Promise<void> {
     const normalized = normalizePath(path);
     if (!normalized) return;
