@@ -1,7 +1,7 @@
 {
   "id": "flowus-sync",
   "name": "FlowUs 同步",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "minAppVersion": "1.15.0",
   "description": "把 FlowUs 里已授权的页面、文件夹和多维表单向同步成 Obsidian Markdown，并下载图片和附件。",
   "author": "FlowUs Sync",

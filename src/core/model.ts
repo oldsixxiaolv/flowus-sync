@@ -82,8 +82,11 @@ export interface FlowUsSource {
    * Download file bytes from a temporary or external URL.
    * This must not go through the FlowUs JSON rate budget.
    * authenticatedRetry sends the bearer token only after a 401/403, and only when the caller allows it.
+   * size is the remote byte length when the API provided one, and is used only to size the download timeout.
    */
-  download?(url: string, options?: { authenticatedRetry?: boolean }): Promise<Uint8Array>;
+  download?(url: string, options?: { authenticatedRetry?: boolean; size?: number | null }): Promise<Uint8Array>;
+  /** Limits hit while listing. The engine surfaces these and the client clears them. */
+  takeLimits?(): string[];
 }
 
 export interface StoredFile {
@@ -100,6 +103,8 @@ export interface NoteStore {
   writeBinary(path: string, bytes: Uint8Array): Promise<void>;
   readBinary(path: string): Promise<Uint8Array | null>;
   exists(path: string): Promise<boolean>;
+  /** Byte length of a vault file, without reading it. Missing files return null. */
+  byteSize?(path: string): Promise<number | null>;
 }
 
 export interface SyncResult {

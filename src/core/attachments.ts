@@ -37,11 +37,16 @@ export interface AttachmentContext {
   downloaded: { count: number };
 }
 
-export function noteIsCurrent(existing: InspectedNote | undefined, node: FlowNode, path: string): boolean {
+export function noteIsCurrent(
+  existing: InspectedNote | undefined,
+  node: FlowNode,
+  path: string,
+  options?: { ignoreAttachments?: boolean },
+): boolean {
   return Boolean(
     existing &&
       existing.path === path &&
-      existing.attachmentsReady &&
+      (options?.ignoreAttachments || existing.attachmentsReady) &&
       node.lastEditedTime &&
       existing.remoteLastEdited === node.lastEditedTime,
   );
@@ -151,7 +156,7 @@ export async function materializePage(input: {
   reuse: boolean;
   /** Record property tables already show file columns, so those files are not appended again. */
   tabular?: boolean;
-}): Promise<{ body: string; warnings: string[]; managed: string[]; incomplete: boolean; entries: SavedFile[] }> {
+}): Promise<{ body: string; warnings: string[]; managed: string[]; incomplete: boolean; truncated: boolean; entries: SavedFile[] }> {
   const collected = await collectPageFiles(input.ctx, input.node, input.body);
   const entries: SavedFile[] = [];
   for (const file of collected.files) {
@@ -170,6 +175,7 @@ export async function materializePage(input: {
     warnings,
     managed: managedPaths(input.notePath, entries, input.ctx.dest),
     incomplete,
+    truncated: collected.truncated,
     entries,
   };
 }
@@ -301,16 +307,21 @@ async function collectPageFiles(
   ctx: AttachmentContext,
   node: FlowNode,
   markdown: string,
-): Promise<{ files: RemoteFile[]; warnings: string[]; incomplete: boolean }> {
+): Promise<{ files: RemoteFile[]; warnings: string[]; incomplete: boolean; truncated: boolean }> {
   const files: RemoteFile[] = [];
   const warnings: string[] = [];
   let incomplete = false;
+  let truncated = false;
   const scan = (node.pageType === "page" || node.pageType === "folder") && ctx.source.listMedia;
   if (scan && ctx.source.listMedia) {
     try {
       const listed = await ctx.source.listMedia(node.id);
       files.push(...listed.files);
-      if (listed.truncated) warnings.push(`「${node.title}」的附件较多，只处理了前面一部分。`);
+      if (listed.truncated) {
+        truncated = true;
+        incomplete = true;
+        warnings.push(`「${node.title}」的附件没有列全，这次不会把它标成已完成，下次同步会继续。`);
+      }
     } catch (error) {
       if (isFatalApi(error)) throw error;
       incomplete = true;
@@ -319,10 +330,6 @@ async function collectPageFiles(
     }
   }
   for (const candidate of markdownFileCandidates(markdown)) {
-    if (files.length >= 100) {
-      warnings.push(`「${node.title}」的附件较多，只处理了前面一部分。`);
-      break;
-    }
     if (files.some((file) => urlMatches(candidate.url, file))) continue;
     files.push(candidate);
   }
@@ -330,7 +337,7 @@ async function collectPageFiles(
     if (files.some((existing) => existing.key === file.key)) continue;
     files.push(file);
   }
-  return { files, warnings, incomplete };
+  return { files, warnings, incomplete, truncated };
 }
 
 async function saveRemoteFile(
@@ -343,7 +350,19 @@ async function saveRemoteFile(
   if (cached) return cached;
   const used = ctx.names.get(ownerPath) ?? new Set<string>();
   ctx.names.set(ownerPath, used);
-  const vaultPath = joinPosix(attachmentDir(ownerPath), buildAttachmentName(file, used));
+  const previousPath = matchingManagedPath(file, options.previousManaged);
+  let vaultPath: string;
+  if (
+    previousPath &&
+    isInsideDest(previousPath, ctx.dest) &&
+    isInsideAttachmentDir(previousPath, ownerPath, ctx.dest)
+  ) {
+    vaultPath = previousPath;
+    const baseName = previousPath.split("/").pop() ?? "";
+    if (baseName) used.add(baseName.toLowerCase());
+  } else {
+    vaultPath = joinPosix(attachmentDir(ownerPath), buildAttachmentName(file, used));
+  }
   const fail = (reason: string, keptPrevious: boolean): SavedFile => {
     const saved = { file, vaultPath, ok: false, reason, keptPrevious, downloaded: false };
     ctx.cache.set(file.key, saved);
@@ -352,13 +371,21 @@ async function saveRemoteFile(
   if (!isInsideDest(vaultPath, ctx.dest) || !isInsideAttachmentDir(vaultPath, ownerPath, ctx.dest)) {
     return fail("路径超出同步目录", false);
   }
-  const already = (await ctx.store.exists(vaultPath)) && (options.previousManaged.includes(vaultPath) || options.reuse);
-  if (options.reuse && already) {
-    const saved = { file, vaultPath, ok: true, reason: "", keptPrevious: false, downloaded: false };
-    ctx.cache.set(file.key, saved);
-    return saved;
+  const onDisk = await ctx.store.exists(vaultPath);
+  const listed = options.previousManaged.includes(vaultPath);
+  if (onDisk && (listed || options.reuse)) {
+    const localSize = ctx.store.byteSize ? await ctx.store.byteSize(vaultPath) : null;
+    const remoteSize = file.size;
+    const sameKnownSize = remoteSize != null && localSize != null && localSize === remoteSize && localSize !== 0;
+    const keepUnchanged = options.reuse && localSize !== 0 && (remoteSize == null || localSize == null || localSize === remoteSize);
+    if (sameKnownSize || keepUnchanged) {
+      const saved = { file, vaultPath, ok: true, reason: "", keptPrevious: false, downloaded: false };
+      ctx.cache.set(file.key, saved);
+      return saved;
+    }
   }
-  if (!ctx.source.download) return fail("无法下载附件", already);
+  const kept = onDisk && (listed || options.reuse);
+  if (!ctx.source.download) return fail("无法下载附件", kept);
   try {
     ctx.onProgress?.(`正在下载附件：${file.caption || file.name}`);
     const bytes = await downloadWithRefresh(ctx, file);
@@ -369,16 +396,17 @@ async function saveRemoteFile(
     return saved;
   } catch (error) {
     if (isFatalApi(error)) throw error;
-    return fail(reasonOf(error), already);
+    return fail(reasonOf(error), kept);
   }
 }
 
 async function downloadWithRefresh(ctx: AttachmentContext, file: RemoteFile): Promise<Uint8Array> {
   const download = ctx.source.download;
   if (!download) throw new AttachmentDownloadError(0, "无法下载附件");
-  const pull = (url: string, internal: boolean) => download.call(ctx.source, url, { authenticatedRetry: internal });
+  const pull = (url: string, internal: boolean, size: number | null) =>
+    download.call(ctx.source, url, { authenticatedRetry: internal, size });
   try {
-    return await pull(file.url, file.internal);
+    return await pull(file.url, file.internal, file.size);
   } catch (error) {
     if (!file.blockId || !ctx.source.refreshMedia) throw error;
     let fresh: RemoteFile | null;
@@ -394,7 +422,7 @@ async function downloadWithRefresh(ctx: AttachmentContext, file: RemoteFile): Pr
     file.size = fresh.size;
     file.contentType = fresh.contentType ?? file.contentType;
     file.identities = [...new Set([...file.identities, ...fresh.identities])];
-    return pull(file.url, file.internal);
+    return pull(file.url, file.internal, file.size);
   }
 }
 
@@ -517,7 +545,7 @@ function markdownFileCandidates(markdown: string): RemoteFile[] {
   const found: RemoteFile[] = [];
   const seen = new Set<string>();
   const add = (url: string, asImage: boolean, caption: string) => {
-    if (!isDownloadable(url, asImage) || found.length >= 50) return;
+    if (!isDownloadable(url, asImage)) return;
     const id = canonicalUrl(url) || url;
     if (seen.has(id)) return;
     seen.add(id);
@@ -591,7 +619,7 @@ function canonicalUrl(url: string): string | null {
 
 function isDownloadable(url: string, asImage: boolean): boolean {
   if (!/^https?:\/\//i.test(url)) return false;
-  if (asImage) return true;
+  if (asImage || hostAllowsAuth(url)) return true;
   return FILE_EXT.test(pathnameOf(url));
 }
 
@@ -705,10 +733,21 @@ function shortId(key: string): string {
   return hashText(key).slice(0, 8);
 }
 
+function matchingManagedPath(file: RemoteFile, previous: string[]): string | null {
+  const prefix = `${shortId(file.key)}-`;
+  return (
+    previous.find((path) => {
+      const name = path.split("/").pop()?.toLowerCase() ?? "";
+      return name.startsWith(prefix);
+    }) ?? null
+  );
+}
+
 function reasonOf(error: unknown): string {
   if (error instanceof AttachmentDownloadError) {
     if (error.status === 401 || error.status === 403) return "链接无效或已过期";
     if (error.status === 404) return "文件不存在";
+    if (error.status === 0 && /超时/.test(error.message)) return error.message;
     if (error.status === 0) return "网络失败或超时";
     return `下载失败（HTTP ${error.status}）`;
   }

@@ -2,6 +2,8 @@ export interface FlowUsSyncSettings {
   token: string;
   destFolder: string;
   perRecordNotes: boolean;
+  /** When false, sync writes Markdown only and leaves files already in the vault alone. */
+  downloadAttachments: boolean;
   intervalMinutes: number;
   extraRootIds: string;
 }
@@ -10,6 +12,7 @@ export const DEFAULT_SETTINGS: FlowUsSyncSettings = {
   token: "",
   destFolder: "FlowUs",
   perRecordNotes: true,
+  downloadAttachments: true,
   intervalMinutes: 0,
   extraRootIds: "",
 };
@@ -34,6 +37,7 @@ export function normalizeSettings(raw: unknown): FlowUsSyncSettings {
     destFolder:
       typeof nested.destFolder === "string" && nested.destFolder.trim() ? nested.destFolder : DEFAULT_SETTINGS.destFolder,
     perRecordNotes: nested.perRecordNotes !== false,
+    downloadAttachments: nested.downloadAttachments !== false,
     intervalMinutes: allowed.has(minutes) ? minutes : 0,
     extraRootIds: typeof nested.extraRootIds === "string" ? nested.extraRootIds : "",
   };
