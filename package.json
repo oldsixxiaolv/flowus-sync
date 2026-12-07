@@ -1,6 +1,6 @@
 {
   "name": "flowus-sync",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "把 FlowUs 已授权的页面单向同步为 Obsidian Markdown，并下载图片和附件",
   "license": "MIT",

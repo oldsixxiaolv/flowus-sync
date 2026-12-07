@@ -20,6 +20,8 @@ export interface RemoteFile {
   /** URL strings and path identities used to rewrite markdown. */
   identities: string[];
   column?: string;
+  /** Page that owns this file, when known. Used to refresh a signed CDN URL. */
+  pageId?: string;
 }
 
 export interface MediaListing {
@@ -82,9 +84,13 @@ export interface FlowUsSource {
    * Download file bytes from a temporary or external URL.
    * This must not go through the FlowUs JSON rate budget.
    * authenticatedRetry sends the bearer token only after a 401/403, and only when the caller allows it.
-   * size is the remote byte length when the API provided one, and is used only to size the download timeout.
+   * size is the remote byte length when the API provided one. It sizes the download timeout and
+   * rejects a body that arrived short. timeoutMs overrides that deadline when set.
    */
-  download?(url: string, options?: { authenticatedRetry?: boolean; size?: number | null }): Promise<Uint8Array>;
+  download?(
+    url: string,
+    options?: { authenticatedRetry?: boolean; size?: number | null; timeoutMs?: number },
+  ): Promise<Uint8Array>;
   /** Limits hit while listing. The engine surfaces these and the client clears them. */
   takeLimits?(): string[];
 }

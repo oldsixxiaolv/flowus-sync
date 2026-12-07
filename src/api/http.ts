@@ -14,6 +14,8 @@ export interface HttpClient {
     method: "GET";
     url: string;
     headers: Record<string, string>;
+    /** Aborted when the download deadline passes. Clients that cannot cancel still must drop the body. */
+    signal?: AbortSignal;
   }): Promise<{ status: number; headers: Record<string, string>; bytes: Uint8Array }>;
 }
 
