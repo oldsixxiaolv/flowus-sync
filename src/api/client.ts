@@ -175,7 +175,10 @@ export class FlowUsClient implements FlowUsSource {
         if (truncated) return;
         if (!block || block.in_trash === true) continue;
         const media = mediaFromBlock(block);
-        if (media) files.push(media);
+        if (media) {
+          media.pageId = pageId;
+          files.push(media);
+        }
         const type = typeof block.type === "string" ? block.type : "";
         if (block.has_children === true && typeof block.id === "string" && !SKIP_BLOCK_WALK.has(type) && !MEDIA_BLOCK_TYPES.has(type)) {
           await walk(block.id, depth + 1);
@@ -202,13 +205,16 @@ export class FlowUsClient implements FlowUsSource {
    * and only when the caller marks the URL as an internal FlowUs file.
    * CDN bytes do not consume the JSON API budget.
    */
-  async download(url: string, options?: { authenticatedRetry?: boolean; size?: number | null }): Promise<Uint8Array> {
-    const timeout = downloadTimeoutMs(options?.size);
+  async download(
+    url: string,
+    options?: { authenticatedRetry?: boolean; size?: number | null; timeoutMs?: number },
+  ): Promise<Uint8Array> {
+    const timeout = resolveDownloadTimeout(options);
     const first = await this.fetchBytes(url, {}, timeout);
-    if (isHttpOk(first.status)) return first.bytes;
+    if (isHttpOk(first.status)) return acceptedDownload(first, options?.size);
     if ((first.status === 401 || first.status === 403) && options?.authenticatedRetry && this.token) {
       const second = await this.fetchBytes(url, { Authorization: `Bearer ${this.token}` }, timeout);
-      if (isHttpOk(second.status)) return second.bytes;
+      if (isHttpOk(second.status)) return acceptedDownload(second, options?.size);
       throw new AttachmentDownloadError(second.status, "附件下载失败");
     }
     throw new AttachmentDownloadError(first.status, "附件下载失败");
@@ -243,9 +249,15 @@ export class FlowUsClient implements FlowUsSource {
     headers: Record<string, string>,
     timeoutMs: number,
   ): Promise<{ status: number; headers: Record<string, string>; bytes: Uint8Array }> {
+    const controller = new AbortController();
     try {
-      return await withTimeout(this.readBytes(url, headers), timeoutMs);
+      const result = await withTimeout(this.readBytes(url, headers, controller.signal), timeoutMs, () => controller.abort());
+      if (controller.signal.aborted) {
+        return { status: 499, headers: {}, bytes: new Uint8Array() };
+      }
+      return result;
     } catch (error) {
+      controller.abort();
       if (error instanceof AttachmentDownloadError) throw error;
       throw new AttachmentDownloadError(0, "附件下载失败");
     }
@@ -254,12 +266,16 @@ export class FlowUsClient implements FlowUsSource {
   private async readBytes(
     url: string,
     headers: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<{ status: number; headers: Record<string, string>; bytes: Uint8Array }> {
+    if (signal?.aborted) return { status: 499, headers: {}, bytes: new Uint8Array() };
     if (this.http.requestBinary) {
-      const response = await this.http.requestBinary({ method: "GET", url, headers });
+      const response = await this.http.requestBinary({ method: "GET", url, headers, signal });
+      if (signal?.aborted) return { status: 499, headers: {}, bytes: new Uint8Array() };
       return { status: response.status, headers: lowerCaseHeaders(response.headers), bytes: response.bytes };
     }
     const response = await this.http.request({ method: "GET", url, headers });
+    if (signal?.aborted) return { status: 499, headers: {}, bytes: new Uint8Array() };
     return {
       status: response.status,
       headers: lowerCaseHeaders(response.headers),
@@ -496,7 +512,8 @@ function pageObjectToNode(raw: any): FlowNode {
 }
 
 const MEDIA_BLOCK_TYPES = new Set(["image", "file", "audio", "video"]);
-const SKIP_BLOCK_WALK = new Set(["child_page", "child_database", "child_mind_map", "link_to_page", "link_page", "folder"]);
+/** Child pages are separate notes. Folder blocks are containers of files on this page, so they are walked. */
+const SKIP_BLOCK_WALK = new Set(["child_page", "child_database", "child_mind_map", "link_to_page", "link_page"]);
 
 function isHttpOk(status: number): boolean {
   return status >= 200 && status < 300;
@@ -504,16 +521,53 @@ function isHttpOk(status: number): boolean {
 
 /**
  * How long one file download may run.
- * A fixed 60s cap fails once the transfer exceeds about one minute of bandwidth
- * (on a typical link, a few hundred megabytes, around 600 MB). Paid FlowUs plans
- * allow single files up to 5 GB; the file object schema has no maximum size.
- * Unknown sizes get 30 minutes. Known sizes are paced at 512 KiB/s, with a 3 hour ceiling.
+ * 512 KiB/s is a comfortable direct link and is optimistic through a local proxy.
+ * Known sizes are paced at 128 KiB/s, plus a minute of slack, with a 3 hour ceiling.
+ * Unknown sizes (markdown links often have none) get 2 hours. A non-positive size
+ * uses that same unknown budget rather than the 60 second floor.
  */
 export function downloadTimeoutMs(size: number | null | undefined): number {
   const cap = 3 * 60 * 60_000;
-  if (size == null || !Number.isFinite(size) || size <= 0) return 30 * 60_000;
-  const estimate = Math.ceil(size / (512 * 1024)) * 1000 + 60_000;
+  const unknown = 2 * 60 * 60_000;
+  if (size == null || !Number.isFinite(size) || size <= 0) return unknown;
+  const estimate = Math.ceil(size / (128 * 1024)) * 1000 + 60_000;
   return Math.min(cap, Math.max(60_000, estimate));
+}
+
+function resolveDownloadTimeout(options?: { size?: number | null; timeoutMs?: number }): number {
+  const override = options?.timeoutMs;
+  if (typeof override === "number" && Number.isFinite(override) && override > 0) return override;
+  return downloadTimeoutMs(options?.size);
+}
+
+/**
+ * A 2xx status is not enough. A proxy can close the stream after requestUrl has
+ * already buffered a short body. Prefer the API file size. When the API did not
+ * send one, require Content-Length, unless the bytes were decoded from a compressed body.
+ */
+export function acceptedDownload(
+  response: { status: number; headers: Record<string, string>; bytes: Uint8Array },
+  declaredSize: number | null | undefined,
+): Uint8Array {
+  if (response.status === 206) throw new AttachmentDownloadError(206, "下载不完整");
+  const length = response.bytes.byteLength;
+  if (typeof declaredSize === "number" && Number.isFinite(declaredSize) && declaredSize >= 0 && declaredSize !== length) {
+    throw new AttachmentDownloadError(0, "下载不完整");
+  }
+  if (typeof declaredSize === "number" && Number.isFinite(declaredSize) && declaredSize >= 0) return response.bytes;
+  const encoding = (response.headers["content-encoding"] ?? "").trim().toLowerCase();
+  if (encoding && encoding !== "identity") return response.bytes;
+  const contentLength = parseByteLength(response.headers["content-length"]);
+  if (contentLength != null && contentLength !== length) throw new AttachmentDownloadError(0, "下载不完整");
+  return response.bytes;
+}
+
+function parseByteLength(value: string | undefined): number | null {
+  if (!value) return null;
+  const match = /^\s*(\d+)/.exec(value);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 export interface ListPayload {
@@ -552,21 +606,31 @@ export async function appendPages(
   }
 }
 
-function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+function withTimeout<T>(work: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (settle: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      settle();
+    };
     const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        onTimeout?.();
+      } catch {
+        // The timeout result still wins if abort itself throws.
+      }
       const minutes = Math.max(1, Math.round(ms / 60_000));
       reject(new AttachmentDownloadError(0, `下载超时（已等待约 ${minutes} 分钟）`));
     }, ms);
+    // Mark the race settled before abort runs, so a synchronous abort rejection
+    // cannot replace the timeout or keep the buffered body on this promise.
     work.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      },
+      (value) => finish(() => resolve(value)),
+      (error) => finish(() => reject(error)),
     );
   });
 }

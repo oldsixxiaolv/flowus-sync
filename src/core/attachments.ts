@@ -35,6 +35,10 @@ export interface AttachmentContext {
   names: Map<string, Set<string>>;
   onProgress?: (message: string) => void;
   downloaded: { count: number };
+  /** One re-read of a page's markdown after a signed URL was rejected. */
+  markdownRefresh?: Map<string, Promise<RemoteFile[]>>;
+  /** One re-read of a page after a file-property URL was rejected. */
+  refreshedNodes?: Map<string, Promise<FlowNode | null>>;
 }
 
 export function noteIsCurrent(
@@ -141,6 +145,7 @@ export function filesFromProperties(properties: unknown, pageId: string): Remote
         size,
         identities: identitiesFor(url),
         column,
+        pageId,
       });
     });
   }
@@ -316,7 +321,7 @@ async function collectPageFiles(
   if (scan && ctx.source.listMedia) {
     try {
       const listed = await ctx.source.listMedia(node.id);
-      files.push(...listed.files);
+      for (const file of listed.files) files.push(file);
       if (listed.truncated) {
         truncated = true;
         incomplete = true;
@@ -330,14 +335,30 @@ async function collectPageFiles(
     }
   }
   for (const candidate of markdownFileCandidates(markdown)) {
-    if (files.some((file) => urlMatches(candidate.url, file))) continue;
-    files.push(candidate);
+    candidate.pageId = node.id;
+    pushUnique(files, candidate);
   }
   for (const file of node.files ?? []) {
-    if (files.some((existing) => existing.key === file.key)) continue;
-    files.push(file);
+    if (!file.pageId) file.pageId = node.id;
+    pushUnique(files, file);
+  }
+  for (const file of files) {
+    if (!file.pageId) file.pageId = node.id;
   }
   return { files, warnings, incomplete, truncated };
+}
+
+function pushUnique(files: RemoteFile[], candidate: RemoteFile): void {
+  const match = files.find((file) => sameMedia(file, candidate));
+  if (!match) {
+    files.push(candidate);
+    return;
+  }
+  if (!match.blockId && candidate.blockId) match.blockId = candidate.blockId;
+  if ((match.size == null || match.size <= 0) && candidate.size != null && candidate.size > 0) match.size = candidate.size;
+  if (!match.contentType && candidate.contentType) match.contentType = candidate.contentType;
+  if (!match.pageId && candidate.pageId) match.pageId = candidate.pageId;
+  match.identities = [...new Set([...match.identities, ...candidate.identities, candidate.url])];
 }
 
 async function saveRemoteFile(
@@ -375,10 +396,7 @@ async function saveRemoteFile(
   const listed = options.previousManaged.includes(vaultPath);
   if (onDisk && (listed || options.reuse)) {
     const localSize = ctx.store.byteSize ? await ctx.store.byteSize(vaultPath) : null;
-    const remoteSize = file.size;
-    const sameKnownSize = remoteSize != null && localSize != null && localSize === remoteSize && localSize !== 0;
-    const keepUnchanged = options.reuse && localSize !== 0 && (remoteSize == null || localSize == null || localSize === remoteSize);
-    if (sameKnownSize || keepUnchanged) {
+    if (localCopyIsComplete(localSize, file.size, listed, options.reuse)) {
       const saved = { file, vaultPath, ok: true, reason: "", keptPrevious: false, downloaded: false };
       ctx.cache.set(file.key, saved);
       return saved;
@@ -389,6 +407,9 @@ async function saveRemoteFile(
   try {
     ctx.onProgress?.(`正在下载附件：${file.caption || file.name}`);
     const bytes = await downloadWithRefresh(ctx, file);
+    if (typeof file.size === "number" && Number.isFinite(file.size) && file.size >= 0 && bytes.byteLength !== file.size) {
+      return fail("下载不完整", kept);
+    }
     await ctx.store.writeBinary(vaultPath, bytes);
     ctx.downloaded.count += 1;
     const saved = { file, vaultPath, ok: true, reason: "", keptPrevious: false, downloaded: true };
@@ -400,6 +421,16 @@ async function saveRemoteFile(
   }
 }
 
+function localCopyIsComplete(localSize: number | null, remoteSize: number | null, listed: boolean, reuse: boolean): boolean {
+  // An unchanged note keeps the files already next to it, including when the API sent no size.
+  if (reuse && localSize !== 0 && (remoteSize == null || localSize == null || localSize === remoteSize)) return true;
+  // An incomplete page is retried in full. Skip a managed file when its byte length matches,
+  // or when the API gave no length and the copy on disk is non-empty.
+  if (!listed || localSize == null) return false;
+  if (remoteSize == null) return localSize > 0;
+  return localSize === remoteSize && (localSize > 0 || remoteSize === 0);
+}
+
 async function downloadWithRefresh(ctx: AttachmentContext, file: RemoteFile): Promise<Uint8Array> {
   const download = ctx.source.download;
   if (!download) throw new AttachmentDownloadError(0, "无法下载附件");
@@ -408,22 +439,94 @@ async function downloadWithRefresh(ctx: AttachmentContext, file: RemoteFile): Pr
   try {
     return await pull(file.url, file.internal, file.size);
   } catch (error) {
-    if (!file.blockId || !ctx.source.refreshMedia) throw error;
-    let fresh: RemoteFile | null;
-    try {
-      fresh = await ctx.source.refreshMedia(file.blockId);
-    } catch (refreshError) {
-      if (isFatalApi(refreshError)) throw refreshError;
-      throw error;
-    }
-    if (!fresh || fresh.url === file.url) throw error;
-    file.url = fresh.url;
-    file.internal = fresh.internal;
-    file.size = fresh.size;
-    file.contentType = fresh.contentType ?? file.contentType;
-    file.identities = [...new Set([...file.identities, ...fresh.identities])];
+    if (!(error instanceof AttachmentDownloadError) || !shouldRefreshLink(error)) throw error;
+    const refreshed = await refreshDownloadUrl(ctx, file, error);
+    if (!refreshed) throw error;
     return pull(file.url, file.internal, file.size);
   }
+}
+
+function shouldRefreshLink(error: AttachmentDownloadError): boolean {
+  return error.status === 401 || error.status === 403 || error.status === 404;
+}
+
+async function refreshDownloadUrl(ctx: AttachmentContext, file: RemoteFile, error: AttachmentDownloadError): Promise<boolean> {
+  if (file.blockId && ctx.source.refreshMedia) {
+    try {
+      const fresh = await ctx.source.refreshMedia(file.blockId);
+      if (fresh?.url && fresh.url !== file.url) {
+        applyFresh(file, fresh);
+        return true;
+      }
+    } catch (refreshError) {
+      if (isFatalApi(refreshError)) throw refreshError;
+    }
+  }
+  if ((error.status !== 401 && error.status !== 403) || !file.internal || !file.pageId) return false;
+  if (await freshMarkdownUrl(ctx, file)) return true;
+  return freshPropertyUrl(ctx, file);
+}
+
+function applyFresh(file: RemoteFile, fresh: RemoteFile): void {
+  file.url = fresh.url;
+  file.internal = fresh.internal;
+  if (typeof fresh.size === "number" && Number.isFinite(fresh.size)) file.size = fresh.size;
+  if (fresh.contentType) file.contentType = fresh.contentType;
+  if (!file.blockId && fresh.blockId) file.blockId = fresh.blockId;
+  file.identities = [...new Set([...file.identities, ...fresh.identities, fresh.url])];
+}
+
+async function freshMarkdownUrl(ctx: AttachmentContext, file: RemoteFile): Promise<boolean> {
+  const pageId = file.pageId;
+  if (!pageId) return false;
+  const candidates = await cachedMarkdownCandidates(ctx, pageId);
+  const match = candidates.find((candidate) => sameMedia(candidate, file) && candidate.url !== file.url);
+  if (!match) return false;
+  const previous = file.url;
+  file.url = match.url;
+  file.identities = [...new Set([...file.identities, previous, ...match.identities, match.url])];
+  return true;
+}
+
+async function cachedMarkdownCandidates(ctx: AttachmentContext, pageId: string): Promise<RemoteFile[]> {
+  const cache = ctx.markdownRefresh ?? (ctx.markdownRefresh = new Map<string, Promise<RemoteFile[]>>());
+  let pending = cache.get(pageId);
+  if (!pending) {
+    pending = ctx.source
+      .readMarkdown(pageId)
+      .then((markdown) => markdownFileCandidates(markdown))
+      .catch((error: unknown) => {
+        if (isFatalApi(error)) throw error;
+        return [];
+      });
+    cache.set(pageId, pending);
+  }
+  return pending;
+}
+
+async function freshPropertyUrl(ctx: AttachmentContext, file: RemoteFile): Promise<boolean> {
+  if (file.source !== "property" || !file.pageId) return false;
+  const cache = ctx.refreshedNodes ?? (ctx.refreshedNodes = new Map<string, Promise<FlowNode | null>>());
+  let pending = cache.get(file.pageId);
+  if (!pending) {
+    pending = ctx.source
+      .getNode(file.pageId)
+      .then((node) => node)
+      .catch((error: unknown) => {
+        if (isFatalApi(error)) throw error;
+        return null;
+      });
+    cache.set(file.pageId, pending);
+  }
+  const node = await pending;
+  const match = node?.files?.find((candidate) => candidate.key === file.key || sameMedia(candidate, file));
+  if (!match || match.url === file.url) return false;
+  const previous = file.url;
+  file.url = match.url;
+  file.internal = match.internal;
+  if (typeof match.size === "number" && Number.isFinite(match.size)) file.size = match.size;
+  file.identities = [...new Set([...file.identities, previous, ...match.identities, match.url])];
+  return true;
 }
 
 function warningsFor(title: string, entries: SavedFile[]): string[] {
@@ -595,9 +698,17 @@ function fileLike(content: Record<string, any>): { url: string; internal: boolea
 }
 
 function urlMatches(url: string, file: RemoteFile): boolean {
-  if (file.identities.includes(url)) return true;
+  if (file.identities.includes(url) || file.url === url) return true;
   const canonical = canonicalUrl(url);
-  return Boolean(canonical && file.identities.includes(canonical));
+  if (canonical && (file.identities.includes(canonical) || canonicalUrl(file.url) === canonical)) return true;
+  const path = objectPath(url);
+  if (!path) return false;
+  if (objectPath(file.url) === path) return true;
+  return file.identities.some((identity) => identity === path || objectPath(identity) === path);
+}
+
+function sameMedia(a: RemoteFile, b: RemoteFile): boolean {
+  return a.key === b.key || urlMatches(a.url, b) || urlMatches(b.url, a);
 }
 
 function identitiesFor(url: string, ossName?: string | null): string[] {
@@ -615,6 +726,38 @@ function canonicalUrl(url: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Storage key shared by cdn.flowus.cn and cdn2.flowus.cn, ignoring the signed query. */
+function objectPath(value: string): string | null {
+  if (!value) return null;
+  if (!/^https?:\/\//i.test(value)) return storageKey(safeDecode(value).replace(/^\/+/, ""));
+  try {
+    const parsed = new URL(value);
+    if (!isCdnHost(parsed.hostname)) return null;
+    return storageKey(safeDecode(parsed.pathname).replace(/^\/+/, ""));
+  } catch {
+    return null;
+  }
+}
+
+function storageKey(path: string): string | null {
+  if (path.length <= 8 || !path.includes("/")) return null;
+  return path;
+}
+
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function isCdnHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (host === "flowus.cn" || host === "allflow.cn" || host === "api.flowus.cn" || host === "api.allflow.cn") return false;
+  return host.endsWith(".flowus.cn") || host.endsWith(".allflow.cn");
 }
 
 function isDownloadable(url: string, asImage: boolean): boolean {
@@ -747,6 +890,7 @@ function reasonOf(error: unknown): string {
   if (error instanceof AttachmentDownloadError) {
     if (error.status === 401 || error.status === 403) return "链接无效或已过期";
     if (error.status === 404) return "文件不存在";
+    if (error.status === 206 || /不完整/.test(error.message)) return "下载不完整";
     if (error.status === 0 && /超时/.test(error.message)) return error.message;
     if (error.status === 0) return "网络失败或超时";
     return `下载失败（HTTP ${error.status}）`;

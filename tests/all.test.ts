@@ -8,7 +8,7 @@ import { FLOWUS_RATE, RequestBudget, retryDelayMs, type Clock } from "../src/cor
 import { runSync } from "../src/core/engine";
 import { ATTACHMENTS_READY, buildNote, inspectNote, parseFrontmatter } from "../src/core/frontmatter";
 import type { DatabaseSnapshot, FlowNode, FlowUsSource, Identity, NoteStore, RemoteFile, StoredFile } from "../src/core/model";
-import { attachmentDir, buildAttachmentName, mediaFromBlock, placeFilesInMarkdown } from "../src/core/attachments";
+import { AttachmentDownloadError, attachmentDir, buildAttachmentName, mediaFromBlock, placeFilesInMarkdown } from "../src/core/attachments";
 import { isInsideDest, joinPosix, sanitizeDest, splitRootIds } from "../src/core/paths";
 import { mindMapToMarkdown, propertyToText } from "../src/core/render";
 
@@ -99,6 +99,7 @@ class TreeSource implements FlowUsSource {
   media: RemoteFile[] = [];
   mediaTruncated = false;
   binaryDownloads: string[] = [];
+  failUrls = new Set<string>();
 
   async identify(): Promise<Identity> {
     this.identified += 1;
@@ -135,8 +136,14 @@ class TreeSource implements FlowUsSource {
   async refreshMedia(blockId: string): Promise<RemoteFile | null> {
     return this.media.find((file) => file.blockId === blockId) ?? null;
   }
-  async download(url: string): Promise<Uint8Array> {
+  async download(url: string, options?: { size?: number | null }): Promise<Uint8Array> {
     this.binaryDownloads.push(url);
+    if (this.failUrls.has(url)) throw new AttachmentDownloadError(403, "附件下载失败");
+    const size = options?.size;
+    if (typeof size === "number" && Number.isFinite(size) && size > 0) {
+      if (size === 4) return new Uint8Array([1, 2, 3, 4]);
+      return new Uint8Array(size);
+    }
     return new Uint8Array([1, 2, 3, 4]);
   }
 }
@@ -752,7 +759,7 @@ test("expired file url is refreshed once and retried with the bearer token", asy
     if (input.method === "BIN") {
       auths.push(input.headers.Authorization);
       if (input.url === expired) return { status: 403, bytes: new TextEncoder().encode(token) };
-      if (input.url === fresh) return { status: 200, bytes: new Uint8Array([9, 9, 9]) };
+      if (input.url === fresh) return { status: 200, bytes: new Uint8Array([9, 9, 9, 9]) };
       throw new Error(`意外下载 ${input.url}`);
     }
     const path = new URL(input.url).pathname;
@@ -776,7 +783,145 @@ test("expired file url is refreshed once and retried with the bearer token", asy
   assert.equal(note.includes("sig=expired"), false);
   assert.equal(note.includes(token), false);
   assert.equal(result.summary.includes(token), false);
-  assert.equal(store.binaries.get("FlowUs/需求 attachments/11111111-示意图.png")?.length, 3);
+  assert.equal(store.binaries.get("FlowUs/需求 attachments/11111111-示意图.png")?.length, 4);
+  assertNoMutations(calls);
+});
+
+test("an expired markdown CDN link is refreshed from a later export", async () => {
+  const token = "test-token-0123456789";
+  const calls: string[] = [];
+  const expired = "https://cdn2.flowus.cn/bucket/paper.pdf?role=free&sign=expired";
+  const fresh = "https://cdn2.flowus.cn/bucket/paper.pdf?role=free&sign=fresh";
+  let markdownReads = 0;
+  const bins: string[] = [];
+  const { client } = attachmentClient(token, calls, (input) => {
+    if (input.method === "BIN") {
+      bins.push(input.url);
+      if (input.url === expired) return { status: 403, bytes: new Uint8Array() };
+      if (input.url === fresh) return { status: 200, bytes: new Uint8Array([4, 4, 4, 4]) };
+      throw new Error(`意外下载 ${input.url}`);
+    }
+    const path = new URL(input.url).pathname;
+    if (path === `/v2/pages/${PAGE}/content/markdown`) {
+      markdownReads += 1;
+      const link = markdownReads === 1 ? expired : fresh;
+      return {
+        status: 200,
+        json: {
+          object: "markdown",
+          page_id: PAGE,
+          markdown: `[论文](${link})`,
+          last_edited_time: "2026-04-02T00:00:00.000Z",
+        },
+      };
+    }
+    return pageRoutes(input.url, { markdown: "", blocks: [] });
+  });
+  const store = new MemoryStore();
+  const result = await runSync({
+    source: client,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
+  });
+  assert.equal(result.failed, 0);
+  assert.equal(result.attachments, 1);
+  assert.equal(markdownReads, 2);
+  assert.deepEqual(bins, [expired, expired, fresh]);
+  const note = store.files.get("FlowUs/需求.md") ?? "";
+  assert.match(note, new RegExp(`flowus_attachments: "${ATTACHMENTS_READY}"`));
+  assert.equal(note.includes("sign=expired"), false);
+  assert.equal(note.includes(token), false);
+  assertNoMutations(calls);
+});
+
+test("a markdown CDN link tied to a block is refreshed with that block", async () => {
+  const token = "test-token-0123456789";
+  const calls: string[] = [];
+  const markdownUrl = "https://cdn2.flowus.cn/bucket/photo.png?role=free&sign=expired";
+  const listed = "https://cdn.flowus.cn/bucket/photo.png?sig=expired";
+  const fresh = "https://cdn.flowus.cn/bucket/photo.png?sig=fresh";
+  const bins: string[] = [];
+  const { client } = attachmentClient(token, calls, (input) => {
+    if (input.method === "BIN") {
+      bins.push(input.url);
+      if (input.url === listed || input.url === markdownUrl) return { status: 403, bytes: new Uint8Array() };
+      if (input.url === fresh) return { status: 200, bytes: new Uint8Array([8, 8, 8, 8]) };
+      throw new Error(`意外下载 ${input.url}`);
+    }
+    const path = new URL(input.url).pathname;
+    if (path === "/v2/blocks/11111111-1111-4111-8111-111111111111") return { status: 200, json: imageBlock(fresh) };
+    return pageRoutes(input.url, { markdown: `![示意图](${markdownUrl})`, blocks: [imageBlock(listed)] });
+  });
+  const store = new MemoryStore();
+  const result = await runSync({
+    source: client,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
+  });
+  assert.equal(result.failed, 0);
+  assert.equal(result.attachments, 1);
+  assert.deepEqual(bins, [listed, listed, fresh]);
+  const note = store.files.get("FlowUs/需求.md") ?? "";
+  assert.match(note, /!\[示意图\]\(<需求 attachments\/11111111-示意图\.png>\)/);
+  assert.match(note, new RegExp(`flowus_attachments: "${ATTACHMENTS_READY}"`));
+  assert.equal(note.includes("role=free"), false);
+  assert.equal(note.includes(token), false);
+  assertNoMutations(calls);
+});
+
+test("an expired file property is refreshed from the page", async () => {
+  const calls: string[] = [];
+  const expired = "https://cdn2.flowus.cn/bucket/spec.pdf?role=free&sign=expired";
+  const fresh = "https://cdn2.flowus.cn/bucket/spec.pdf?role=free&sign=fresh";
+  let pageReads = 0;
+  const bins: string[] = [];
+  const { client } = attachmentClient("test-token-0123456789", calls, (input) => {
+    if (input.method === "BIN") {
+      bins.push(input.url);
+      if (input.url === expired) return { status: 403, bytes: new Uint8Array() };
+      if (input.url === fresh) return { status: 200, bytes: new Uint8Array([4, 4, 4, 4]) };
+      throw new Error(`意外下载 ${input.url}`);
+    }
+    const path = new URL(input.url).pathname;
+    if (path === `/v2/pages/${PAGE}`) {
+      pageReads += 1;
+      const url = pageReads === 1 ? expired : fresh;
+      return {
+        status: 200,
+        json: {
+          ...pageObject(PAGE, "需求"),
+          properties: {
+            title: { type: "title", title: [{ plain_text: "需求" }] },
+            附件: {
+              type: "files",
+              files: [{ name: "规格.pdf", type: "file", file: { url, expiry_time: "2026-04-02T01:00:00.000Z", size: 4 } }],
+            },
+          },
+        },
+      };
+    }
+    return pageRoutes(input.url, { markdown: "正文", blocks: [] });
+  });
+  const store = new MemoryStore();
+  const result = await runSync({
+    source: client,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
+  });
+  assert.equal(result.failed, 0);
+  assert.equal(result.attachments, 1);
+  assert.equal(pageReads, 2);
+  assert.deepEqual(bins, [expired, expired, fresh]);
+  assert.match(store.files.get("FlowUs/需求.md") ?? "", new RegExp(`flowus_attachments: "${ATTACHMENTS_READY}"`));
   assertNoMutations(calls);
 });
 
@@ -844,12 +989,61 @@ test("external file 403 does not send the bearer token", async () => {
 test("download timeout grows with file size instead of stopping near one minute", () => {
   const small = downloadTimeoutMs(100);
   assert.ok(small >= 60_000 && small < 120_000);
-  assert.equal(downloadTimeoutMs(null), 30 * 60_000);
+  assert.equal(downloadTimeoutMs(null), 2 * 60 * 60_000);
+  assert.equal(downloadTimeoutMs(0), 2 * 60 * 60_000);
+  assert.ok(downloadTimeoutMs(600 * 1024 * 1024) > 60 * 60_000);
   assert.ok(downloadTimeoutMs(600 * 1024 * 1024) > 10 * 60_000);
   const fiveGigabytes = 5 * 1024 * 1024 * 1024;
   const large = downloadTimeoutMs(fiveGigabytes);
   assert.ok(large > 2 * 60 * 60_000);
   assert.ok(large <= 3 * 60 * 60_000);
+  const slowHour = downloadTimeoutMs(128 * 1024 * 60 * 60);
+  assert.ok(slowHour > 60 * 60_000);
+});
+
+test("a download timeout aborts the in-flight body instead of keeping it", async () => {
+  let aborted = false;
+  let delivered = false;
+  const http: HttpClient = {
+    async request() {
+      return { status: 200, headers: {}, body: "{}" };
+    },
+    async requestBinary(input) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          delivered = true;
+          resolve();
+        }, 2_000);
+        const onAbort = () => {
+          aborted = true;
+          clearTimeout(timer);
+          reject(new Error("aborted"));
+        };
+        if (input.signal?.aborted) onAbort();
+        else input.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      delivered = true;
+      return { status: 200, headers: {}, bytes: new Uint8Array(64) };
+    },
+  };
+  await assert.rejects(
+    () => quietClient(http).download("https://cdn.flowus.cn/bucket/slow.bin", { timeoutMs: 40, size: 64 }),
+    /下载超时/,
+  );
+  assert.equal(aborted, true);
+  assert.equal(delivered, false);
+});
+
+test("partial content is not treated as a full file", async () => {
+  const http: HttpClient = {
+    async request() {
+      return { status: 200, headers: {}, body: "{}" };
+    },
+    async requestBinary() {
+      return { status: 206, headers: { "content-length": "4" }, bytes: new Uint8Array([1, 2, 3, 4]) };
+    },
+  };
+  await assert.rejects(() => quietClient(http).download("https://cdn.flowus.cn/bucket/a.bin", { size: 4 }), /下载不完整/);
 });
 
 test("paged lists keep the pages already read when a safety cap is hit", async () => {
@@ -974,6 +1168,34 @@ test("listMedia reads every file block, later block pages, and deep containers",
   assert.equal(paged.files.length, 1);
   assert.equal(paged.truncated, false);
   assert.equal(paged.files[0]?.caption, "第六页.png");
+
+  const folderId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  const nestedId = blockId(3);
+  const folder = await listMediaOf(PAGE, (pathname) => {
+    if (pathname === `/v2/blocks/${PAGE}/children`) {
+      return {
+        results: [
+          {
+            object: "block",
+            id: folderId,
+            type: "folder",
+            has_children: true,
+            in_trash: false,
+            folder: { rich_text: [] },
+          },
+        ],
+        has_more: false,
+        next_cursor: null,
+      };
+    }
+    if (pathname === `/v2/blocks/${folderId}/children`) {
+      return { results: [imageAt(nestedId, "夹内.png")], has_more: false, next_cursor: null };
+    }
+    throw new Error(pathname);
+  });
+  assert.equal(folder.files.length, 1);
+  assert.equal(folder.files[0]?.blockId, nestedId);
+  assert.equal(folder.files[0]?.pageId, PAGE);
 });
 
 test("markdown file links are not capped at 50 and FlowUs CDN links need no extension", async () => {
@@ -1037,6 +1259,41 @@ test("an incomplete attachment list is retried and completed files are not downl
   assert.equal(source.binaryDownloads.length - downloadsBefore, 1);
   assert.equal(source.binaryDownloads.at(-1), "https://cdn.flowus.cn/bucket/second.png");
   assert.match(store.files.get(notePath) ?? "", new RegExp(`flowus_attachments: "${ATTACHMENTS_READY}"`));
+  assert.equal(store.binaries.size, 2);
+});
+
+test("retrying an incomplete page skips files already on disk", async () => {
+  const source = new TreeSource();
+  const page = node({ id: PAGE, title: "需求", pageType: "page", lastEditedTime: "2026-04-02T00:00:00.000Z" });
+  source.roots = [page];
+  const kept = "https://cdn.flowus.cn/bucket/kept.pdf";
+  const expired = "https://cdn2.flowus.cn/bucket/expired.pdf?role=free&sign=old";
+  const course = "https://cdn.flowus.cn/bucket/course.mp4";
+  source.markdown.set(PAGE, `[论文](${kept})\n\n[视频](${expired})`);
+  source.media = [
+    remoteFile({
+      key: "33333333-3333-4333-8333-333333333333",
+      blockId: "33333333-3333-4333-8333-333333333333",
+      url: course,
+      kind: "video",
+      name: "course.mp4",
+      caption: "课程",
+      size: 8,
+      identities: [course],
+    }),
+  ];
+  source.failUrls.add(expired);
+  const store = new MemoryStore();
+  const first = await syncTree(source, store);
+  assert.equal(first.attachments, 2);
+  const notePath = "FlowUs/需求.md";
+  assert.equal((store.files.get(notePath) ?? "").includes("flowus_attachments"), false);
+  source.binaryDownloads.length = 0;
+  const second = await syncTree(source, store);
+  assert.equal(second.failed, 0);
+  assert.equal(second.attachments, 0);
+  assert.deepEqual(source.binaryDownloads, [expired]);
+  assert.equal((store.files.get(notePath) ?? "").includes("flowus_attachments"), false);
   assert.equal(store.binaries.size, 2);
 });
 
@@ -1155,7 +1412,7 @@ test("hitting the page safety limit still writes the pages already found", async
   assert.equal(store.files.size, 1);
 });
 
-test("large files are downloaded even when size and content-length are huge", async () => {
+test("a short body is not a successful download and does not mark the page complete", async () => {
   const calls: string[] = [];
   const huge = imageBlock("https://cdn.flowus.cn/bucket/huge.mp4?sig=1");
   huge.image.file.size = 200 * 1024 * 1024;
@@ -1177,12 +1434,90 @@ test("large files are downloaded even when size and content-length are huge", as
     mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
   });
   assert.equal(result.failed, 0);
-  assert.equal(result.attachments, 1);
-  assert.equal(store.binaries.has("FlowUs/需求 attachments/11111111-大视频.mp4"), true);
-  assert.deepEqual(store.binaries.get("FlowUs/需求 attachments/11111111-大视频.mp4"), new Uint8Array([9, 9, 9, 9]));
-  assert.match(store.files.get("FlowUs/需求.md") ?? "", /正文/);
+  assert.equal(result.attachments, 0);
+  assert.equal(store.binaries.size, 0);
+  const note = store.files.get("FlowUs/需求.md") ?? "";
+  assert.match(note, /正文/);
+  assert.match(note, /下载不完整/);
+  assert.equal(note.includes("flowus_attachments"), false);
+  assert.equal(calls.some((call) => call.startsWith("BIN ")), true);
   assert.doesNotMatch(result.summary, /20MB|100MB|上限/);
   assertNoMutations(calls);
+});
+
+test("a body that matches the API size is kept even when content-length is larger", async () => {
+  const calls: string[] = [];
+  const file = imageBlock("https://cdn.flowus.cn/bucket/photo.png?sig=1");
+  const { client } = attachmentClient("test-token-0123456789", calls, (input) => {
+    if (input.method === "BIN") {
+      return { status: 200, headers: { "content-length": String(200 * 1024 * 1024) }, bytes: new Uint8Array([9, 9, 9, 9]) };
+    }
+    return pageRoutes(input.url, { markdown: "正文", blocks: [file] });
+  });
+  const store = new MemoryStore();
+  const result = await runSync({
+    source: client,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
+  });
+  assert.equal(result.failed, 0);
+  assert.equal(result.attachments, 1);
+  assert.deepEqual(store.binaries.get("FlowUs/需求 attachments/11111111-示意图.png"), new Uint8Array([9, 9, 9, 9]));
+  assert.match(store.files.get("FlowUs/需求.md") ?? "", new RegExp(`flowus_attachments: "${ATTACHMENTS_READY}"`));
+  assertNoMutations(calls);
+});
+
+test("markdown links without a size must match content-length, except decoded bodies", async () => {
+  const url = "https://cdn2.flowus.cn/bucket/plain.pdf?role=free&sign=1";
+  const calls: string[] = [];
+  const truncated = imageBlock(url);
+  (truncated.image.file as { size?: number }).size = undefined;
+  truncated.image.caption = [{ plain_text: "plain.pdf" }];
+  const { client } = attachmentClient("test-token-0123456789", calls, (input) => {
+    if (input.method === "BIN") {
+      return { status: 200, headers: { "content-length": "100" }, bytes: new Uint8Array([1, 2, 3, 4]) };
+    }
+    return pageRoutes(input.url, { markdown: "正文", blocks: [truncated] });
+  });
+  const store = new MemoryStore();
+  const result = await runSync({
+    source: client,
+    store,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
+  });
+  assert.equal(result.attachments, 0);
+  assert.equal(store.binaries.size, 0);
+  assert.equal((store.files.get("FlowUs/需求.md") ?? "").includes("flowus_attachments"), false);
+
+  const encoded = imageBlock("https://cdn2.flowus.cn/bucket/gzip.pdf?role=free&sign=1");
+  (encoded.image.file as { size?: number }).size = undefined;
+  const { client: gzipClient } = attachmentClient("test-token-0123456789", [], (input) => {
+    if (input.method === "BIN") {
+      return {
+        status: 200,
+        headers: { "content-length": "100", "content-encoding": "gzip" },
+        bytes: new Uint8Array([1, 2, 3, 4]),
+      };
+    }
+    return pageRoutes(input.url, { markdown: "正文", blocks: [encoded] });
+  });
+  const gzipStore = new MemoryStore();
+  const gzipResult = await runSync({
+    source: gzipClient,
+    store: gzipStore,
+    destFolder: "FlowUs",
+    perRecordNotes: true,
+    now: () => "2026-04-05T00:00:00.000Z",
+    mode: { type: "page", pageId: PAGE, anchorPath: "FlowUs/需求.md" },
+  });
+  assert.equal(gzipResult.attachments, 1);
+  assert.match(gzipStore.files.get("FlowUs/需求.md") ?? "", new RegExp(`flowus_attachments: "${ATTACHMENTS_READY}"`));
 });
 
 test("database file properties download next to the record", async () => {
